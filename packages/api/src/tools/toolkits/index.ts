@@ -7,4 +7,5 @@ export * from './oai';
 export * from './prompt';
 export * from './sdcpp';
 export * from './stableDiffusion';
+export * from './stableDiffusionParams';
 export * from './web';
