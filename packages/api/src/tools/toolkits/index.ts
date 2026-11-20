@@ -8,4 +8,5 @@ export * from './prompt';
 export * from './sdcpp';
 export * from './stableDiffusion';
 export * from './stableDiffusionParams';
+export * from './stableDiffusionResult';
 export * from './web';
