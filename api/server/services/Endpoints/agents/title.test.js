@@ -373,6 +373,87 @@ describe('agents addTitle', () => {
     expect(onTitleGenerated).toHaveBeenCalledTimes(1);
   });
 
+  const readTitleState = () => {
+    const jobId = mockTitleStateStore.get('user-1-cid');
+    return JSON.parse(mockTitleStateStore.get(`user-1-cid:${jobId}`));
+  };
+
+  it('retries an immediate title queued behind its response once the turn completes', async () => {
+    const { TitleGenerationTimeoutError, TITLE_GENERATION_HEADERS_TIMEOUT } =
+      jest.requireActual('@librechat/api');
+    const client = makeClient('Late Title');
+    client.titleConvo.mockImplementationOnce(async ({ abortController }) => {
+      abortController.abort(new TitleGenerationTimeoutError(TITLE_GENERATION_HEADERS_TIMEOUT));
+      return undefined;
+    });
+    let completeTurn;
+    const retryAfter = new Promise((resolve) => {
+      completeTurn = resolve;
+    });
+
+    const pending = addTitle(makeReq(), {
+      text: 'hi',
+      client,
+      conversationId: 'cid',
+      immediate: true,
+      convoReady: Promise.resolve(),
+      signal: new AbortController().signal,
+      retryAfter,
+    });
+    await flush();
+
+    expect(client.titleConvo).toHaveBeenCalledTimes(1);
+    expect(readTitleState()).toMatchObject({ status: 'pending' });
+
+    completeTurn();
+    await pending;
+
+    expect(client.titleConvo).toHaveBeenCalledTimes(2);
+    expect(client.titleConvo).toHaveBeenLastCalledWith(
+      expect.objectContaining({ text: 'hi', immediate: true }),
+    );
+    expect(mockSaveConvo).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ conversationId: 'cid', title: 'Late Title' }),
+      expect.anything(),
+    );
+    expect(readTitleState()).toMatchObject({ status: 'complete', title: 'Late Title' });
+  });
+
+  it('reports a failed title as an error rather than a cancellation', async () => {
+    const client = makeClient();
+    client.titleConvo.mockResolvedValueOnce(undefined);
+
+    await addTitle(makeReq(), {
+      text: 'hi',
+      client,
+      conversationId: 'cid',
+      immediate: true,
+      convoReady: Promise.resolve(),
+      signal: new AbortController().signal,
+    });
+
+    expect(readTitleState()).toMatchObject({ status: 'error', code: 'title_generation_failed' });
+  });
+
+  it('reports a stopped title as cancelled', async () => {
+    const client = makeClient();
+    client.titleConvo.mockResolvedValueOnce(undefined);
+    const stop = new AbortController();
+    stop.abort();
+
+    await addTitle(makeReq(), {
+      text: 'hi',
+      client,
+      conversationId: 'cid',
+      immediate: true,
+      convoReady: Promise.resolve(),
+      signal: stop.signal,
+    });
+
+    expect(readTitleState()).toMatchObject({ status: 'cancelled' });
+  });
+
   /** An immediate-mode title saves while the turn is still running, so its write can
    *  overlap the response's. Rebuilding `messages` from a pre-response snapshot would
    *  erase the response's own appended id for good, so the title asks for the

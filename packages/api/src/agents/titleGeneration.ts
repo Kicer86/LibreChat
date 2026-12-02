@@ -42,8 +42,9 @@ export function createTitleGenerationWatchdog({
   const schedule = (timeout: number, code: TitleGenerationTimeoutCode) => {
     clearTimeout(timer);
     timer = setTimeout(() => {
-      abortController.abort();
-      rejectTimeout?.(new TitleGenerationTimeoutError(code));
+      const error = new TitleGenerationTimeoutError(code);
+      abortController.abort(error);
+      rejectTimeout?.(error);
     }, timeout);
   };
 
@@ -72,4 +73,89 @@ export function createTitleGenerationWatchdog({
   };
 
   return { callback, run };
+}
+
+/** The provider never started streaming before the first-response timeout fired. */
+export function isTitleQueueTimeout(reason: unknown): boolean {
+  return (
+    reason instanceof TitleGenerationTimeoutError &&
+    reason.code === TITLE_GENERATION_HEADERS_TIMEOUT
+  );
+}
+
+type TitleAttempt<T> = (abortController: AbortController) => Promise<T | undefined>;
+
+type QueuedTitleOptions<T> = {
+  attempt: TitleAttempt<T>;
+  /** Cancels the attempt in flight and any retry still waiting (Stop, failed turn). */
+  signal?: AbortSignal;
+  /** Resolves once the turn sharing the title's provider capacity has completed. */
+  retryAfter?: Promise<void>;
+  onRetry?: () => void;
+};
+
+async function runLinkedAttempt<T>(
+  attempt: TitleAttempt<T>,
+  signal?: AbortSignal,
+): Promise<{ value: T | undefined; queueTimedOut: boolean }> {
+  const abortController = new AbortController();
+  const abort = () => abortController.abort();
+  if (signal?.aborted) {
+    abort();
+  } else {
+    signal?.addEventListener('abort', abort, { once: true });
+  }
+  try {
+    const value = await attempt(abortController);
+    return { value, queueTimedOut: isTitleQueueTimeout(abortController.signal.reason) };
+  } finally {
+    signal?.removeEventListener('abort', abort);
+    if (!abortController.signal.aborted) {
+      abortController.abort();
+    }
+  }
+}
+
+function waitForRetry(retryAfter: Promise<void>, signal?: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve(false);
+      return;
+    }
+    const cancel = () => resolve(false);
+    signal?.addEventListener('abort', cancel, { once: true });
+    const settle = (ready: boolean) => {
+      signal?.removeEventListener('abort', cancel);
+      resolve(ready && signal?.aborted !== true);
+    };
+    retryAfter.then(
+      () => settle(true),
+      () => settle(false),
+    );
+  });
+}
+
+/**
+ * Runs a title attempt linked to `signal`. An immediate title competes with its own
+ * turn for provider capacity, so on a single-slot deployment it queues behind the
+ * response and can reach the first-response timeout before the provider starts it.
+ * Such an attempt consumed no output, so it is retried once after `retryAfter`
+ * resolves; a cancelled turn aborts `signal` and retries nothing.
+ */
+export async function generateTitleWithQueueRetry<T>({
+  attempt,
+  signal,
+  retryAfter,
+  onRetry,
+}: QueuedTitleOptions<T>): Promise<T | undefined> {
+  const first = await runLinkedAttempt(attempt, signal);
+  if (first.value != null || retryAfter == null || !first.queueTimedOut) {
+    return first.value;
+  }
+  if (!(await waitForRetry(retryAfter, signal))) {
+    return;
+  }
+  onRetry?.();
+  const retry = await runLinkedAttempt(attempt, signal);
+  return retry.value;
 }

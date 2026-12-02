@@ -7320,10 +7320,12 @@ describe('ResumableAgentController resume metadata', () => {
       mockGenerationJobManager.finishTerminalJob.mockImplementation(async () => signalFinished());
 
       let titleSignal;
+      let titleRetry;
       const addTitle =
         suppliedAddTitle ??
         jest.fn(async (_req, options) => {
           titleSignal = options?.signal;
+          titleRetry = options?.retryAfter;
         });
 
       const client = {
@@ -7376,7 +7378,7 @@ describe('ResumableAgentController resume metadata', () => {
       await nextTick();
       await nextTick();
 
-      return { addTitle, getTitleSignal: () => titleSignal };
+      return { addTitle, getTitleSignal: () => titleSignal, getTitleRetry: () => titleRetry };
     };
 
     it('skips deferred title generation when an empty preempt boundary truncates the first turn', async () => {
@@ -7487,17 +7489,25 @@ describe('ResumableAgentController resume metadata', () => {
     });
 
     it('cancels an in-flight immediate title when the turn ends preempt-incomplete', async () => {
-      const { addTitle, getTitleSignal } = await runFirstTurn({ run: preemptIncompleteRun });
+      const { addTitle, getTitleSignal, getTitleRetry } = await runFirstTurn({
+        run: preemptIncompleteRun,
+      });
+      const retryOpened = jest.fn();
+      getTitleRetry().then(retryOpened);
+      await nextTick();
 
       expect(addTitle).toHaveBeenCalledTimes(1);
       expect(getTitleSignal().aborted).toBe(true);
+      expect(retryOpened).not.toHaveBeenCalled();
     });
 
     it('lets an immediate title proceed for a completed first turn', async () => {
-      const { addTitle, getTitleSignal } = await runFirstTurn();
+      const { addTitle, getTitleSignal, getTitleRetry } = await runFirstTurn();
 
       expect(addTitle).toHaveBeenCalledTimes(1);
       expect(getTitleSignal().aborted).toBe(false);
+      /** The response released the provider, so a title queued behind it may retry. */
+      await expect(getTitleRetry()).resolves.toBeUndefined();
     });
 
     /**

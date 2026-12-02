@@ -1,6 +1,7 @@
 const {
   isEnabled,
   publishConversationTitle,
+  generateTitleWithQueueRetry,
   createTitleGenerationTracker,
 } = require('@librechat/api');
 const { logger } = require('@librechat/data-schemas');
@@ -33,6 +34,9 @@ const { resolveConversationTitle } = require('../titlePolicy');
  *   is superseded by a newer run (or the turn failed), so a stale title does not
  *   clobber the conversation now owned by the newer run. A plain user Stop does
  *   NOT abort this — its generated title is kept.
+ * @param {Promise<void>} [params.retryAfter] - Resolves once the turn completed. An
+ *   immediate title that timed out waiting for the provider's first response (queued
+ *   behind its own turn) is retried once after it; `signal` cancels that retry.
  * @param {(params: { conversationId: string, title: string }) => Promise<void>|void} [params.onTitleGenerated]
  *   Called after caching the title for the live stream.
  */
@@ -47,6 +51,7 @@ const addTitle = async (
     convoReady,
     signal,
     discardSignal,
+    retryAfter,
     onTitleGenerated,
   },
 ) => {
@@ -87,32 +92,22 @@ const addTitle = async (
   const key = `${req.user.id}-${convoId}`;
   try {
     await tracker?.pending();
-    const abortController = new AbortController();
-    /** Propagate a request abort (Stop) to the title generation so a cancelled
-     *  turn does not consume the title model or surface a title. */
-    if (signal) {
-      if (signal.aborted) {
-        abortController.abort();
-      } else {
-        signal.addEventListener('abort', () => abortController.abort(), { once: true });
-      }
-    }
     if (!client || typeof client.titleConvo !== 'function') {
       await tracker?.unavailable();
       return;
     }
-    const generatedTitle = await client.titleConvo({
-      text,
-      abortController,
-      immediate,
+    /** `signal` (Stop) aborts each attempt so a cancelled turn does not consume the
+     *  title model or surface a title. */
+    const generatedTitle = await generateTitleWithQueueRetry({
+      signal,
+      retryAfter,
+      attempt: (abortController) => client.titleConvo({ text, abortController, immediate }),
+      onRetry: () => logger.debug(`[${key}] Retrying title queued behind its response`),
     });
-    if (!abortController.signal.aborted) {
-      abortController.abort();
-    }
 
     if (!generatedTitle) {
       logger.debug(`[${key}] No title generated`);
-      if (abortController.signal.aborted) {
+      if (signal?.aborted) {
         await tracker?.cancelled();
       } else {
         await tracker?.error('title_generation_failed');

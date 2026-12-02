@@ -2341,6 +2341,13 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
        *  Only a superseded/failed stream aborts this to discard such a title so it
        *  cannot clobber the conversation now owned by the newer run. */
       const titleDiscardController = new AbortController();
+      /** Opens once the turn completed, so an immediate title that timed out queued
+       *  behind this response can retry on the freed provider. Every other exit
+       *  aborts `titleAbortController`, which cancels that retry instead. */
+      let openTitleRetry;
+      const titleRetryReady = new Promise((resolve) => {
+        openTitleRetry = resolve;
+      });
       const abortTitleOnJobAbort = () => titleAbortController.abort();
       if (job.abortController.signal.aborted) {
         titleAbortController.abort();
@@ -2766,6 +2773,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
             convoReady,
             signal: titleAbortController.signal,
             discardSignal: titleDiscardController.signal,
+            retryAfter: titleRetryReady,
             onTitleGenerated: emitTitleEvent,
           }).catch((err) => {
             logger.error('[ResumableAgentController] Error in immediate title generation', err);
@@ -3214,6 +3222,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           titleAbortController.abort();
         } else {
           job.abortController.signal.removeEventListener('abort', abortTitleOnJobAbort);
+          openTitleRetry();
         }
 
         // Backstop for a turn whose user-message write never reported a conversation
