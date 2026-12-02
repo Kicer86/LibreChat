@@ -90,6 +90,7 @@ const {
   ContentTypes,
   imageGenTools,
   AuthTypeEnum,
+  imageInputTools,
   EModelEndpoint,
   EToolResources,
   isActionTool,
@@ -164,7 +165,7 @@ const getActiveToolResources = (toolResources, tools) => {
     activeResources[EToolResources.file_search] = toolResources[EToolResources.file_search];
   }
   if (
-    (tools.includes('image_gen_oai') || tools.includes('gemini_image_gen')) &&
+    tools.some((tool) => imageInputTools.has(tool)) &&
     toolResources[EToolResources.image_edit] != null
   ) {
     activeResources[EToolResources.image_edit] = toolResources[EToolResources.image_edit];
@@ -1584,6 +1585,17 @@ async function loadToolDefinitionsWrapper({
       });
       if (toolContext) {
         dynamicToolContextMap.gemini_image_gen = toolContext;
+      }
+    }
+
+    if (filteredTools.includes('stable-diffusion')) {
+      const toolContext = buildImageToolContext({
+        imageFiles,
+        toolName: 'stable-diffusion',
+        contextDescription: 'image-to-image (img2img)',
+      });
+      if (toolContext) {
+        dynamicToolContextMap['stable-diffusion'] = toolContext;
       }
     }
   }

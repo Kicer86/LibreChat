@@ -8,11 +8,16 @@
  * dumping base64 into token counting and causing context exhaustion.
  */
 
+const { Readable } = require('stream');
 const axios = require('axios');
 const fetch = require('node-fetch');
 const { logger } = require('@librechat/data-schemas');
 const { ContentTypes } = require('librechat-data-provider');
 const { ToolMessage } = require('@librechat/agents/langchain/messages');
+const {
+  createGeneratedImageRegistry,
+  clearStableDiffusionBackendCache,
+} = require('@librechat/api');
 const StableDiffusionAPI = require('../StableDiffusion');
 const FluxAPI = require('../FluxAPI');
 
@@ -463,6 +468,8 @@ describe('image tools - agent mode ToolMessage format', () => {
 
   describe('StableDiffusion', () => {
     beforeEach(() => {
+      clearStableDiffusionBackendCache();
+      axios.get.mockResolvedValue({ status: 404, data: 'Not Found' });
       axios.post.mockResolvedValue({
         data: {
           images: [FAKE_BASE64],
@@ -501,6 +508,189 @@ describe('image tools - agent mode ToolMessage format', () => {
       expect(Array.isArray(artifactContent)).toBe(true);
       expect(artifactContent[0].type).toBe(ContentTypes.IMAGE_URL);
       expect(artifactContent[0].image_url.url).toContain('base64');
+    });
+
+    it('generates from text with txt2img when no image is given', async () => {
+      const sd = new StableDiffusionAPI({ isAgent: true, override: true, userId: 'user-1' });
+      await sd.invoke(makeToolCall('stable-diffusion', { prompt: 'a box', negative_prompt: '' }));
+
+      expect(axios.post).toHaveBeenCalledWith(
+        'http://localhost:7860/sdapi/v1/txt2img',
+        expect.not.objectContaining({ init_images: expect.anything() }),
+        expect.any(Object),
+      );
+    });
+
+    it('sends fixed steps and CFG scale to a WebUI server', async () => {
+      const sd = new StableDiffusionAPI({ isAgent: true, override: true, userId: 'user-1' });
+      await sd.invoke(makeToolCall('stable-diffusion', { prompt: 'a box' }));
+
+      expect(axios.get).toHaveBeenCalledWith(
+        'http://localhost:7860/sdcpp/v1/capabilities',
+        expect.objectContaining({ timeout: expect.any(Number) }),
+      );
+      expect(axios.post.mock.calls[0][1]).toMatchObject({ steps: 22, cfg_scale: 4.5 });
+    });
+
+    it('leaves the size to the stable-diffusion.cpp recipe, with fixed steps and CFG scale', async () => {
+      axios.get.mockResolvedValue({ status: 200, data: { current_mode: 'img_gen', defaults: {} } });
+      const sd = new StableDiffusionAPI({ isAgent: true, override: true, userId: 'user-1' });
+      await sd.invoke(makeToolCall('stable-diffusion', { prompt: 'a box' }));
+
+      expect(axios.post).toHaveBeenCalledWith(
+        'http://localhost:7860/sdapi/v1/txt2img',
+        { prompt: 'a box', cfg_scale: 4.5, steps: 22 },
+        expect.any(Object),
+      );
+    });
+
+    it('returns the ID the generated image is saved under, for later img2img', async () => {
+      const sd = new StableDiffusionAPI({ isAgent: true, override: true, userId: 'user-1' });
+      const result = await sd.invoke(
+        makeToolCall('stable-diffusion', { prompt: 'a box', negative_prompt: '' }),
+      );
+
+      const [fileId] = result.artifact.file_ids;
+      expect(fileId).toEqual(expect.any(String));
+      expect(JSON.stringify(result.content)).toContain(`generated_image_id: \\"${fileId}\\"`);
+    });
+
+    describe('img2img', () => {
+      const attached = {
+        file_id: 'img-1',
+        filepath: '/images/user-1/img-1.png',
+        source: 'local',
+        type: 'image/png',
+        width: 1600,
+        height: 900,
+      };
+      const imageBytes = Buffer.from('attached-image-bytes');
+      const req = { user: { id: 'user-1' }, config: {} };
+      const makeImageTool = (fields = {}) =>
+        new StableDiffusionAPI({
+          isAgent: true,
+          override: true,
+          userId: 'user-1',
+          req,
+          imageFiles: [attached],
+          findImageFiles: jest.fn().mockResolvedValue([]),
+          getStrategyFunctions: () => ({
+            getDownloadStream: jest.fn().mockResolvedValue(Readable.from([imageBytes])),
+          }),
+          ...fields,
+        });
+
+      it('sends the attached image to img2img, sized like the input', async () => {
+        const sd = makeImageTool();
+        const result = await sd.invoke(
+          makeToolCall('stable-diffusion', {
+            prompt: 'as a watercolor painting',
+            negative_prompt: '',
+            image_ids: ['img-1'],
+            denoising_strength: 0.4,
+          }),
+        );
+
+        expect(axios.post).toHaveBeenCalledWith(
+          'http://localhost:7860/sdapi/v1/img2img',
+          expect.objectContaining({
+            prompt: 'as a watercolor painting',
+            init_images: [imageBytes.toString('base64')],
+            denoising_strength: 0.4,
+            width: 1024,
+            height: 576,
+          }),
+          expect.any(Object),
+        );
+        expect(result.artifact?.content?.[0].type).toBe(ContentTypes.IMAGE_URL);
+      });
+
+      it('changes an image generated earlier in the same run before its file is saved', async () => {
+        /** Each tool call gets a new tool, as with event-driven tool execution; the request and
+         *  the registry are what the calls share. The saved file does not exist yet. */
+        const generatedImages = createGeneratedImageRegistry();
+        const findImageFiles = jest.fn().mockResolvedValue([]);
+        const generatedBytes = Buffer.from('freshly-generated');
+        axios.post.mockResolvedValueOnce({
+          data: {
+            images: [generatedBytes.toString('base64')],
+            info: JSON.stringify({ width: 1024, height: 1024, infotexts: [] }),
+          },
+        });
+
+        const first = await makeImageTool({
+          imageFiles: [],
+          findImageFiles,
+          generatedImages,
+        }).invoke(makeToolCall('stable-diffusion', { prompt: 'a box' }));
+        const [generatedId] = first.artifact.file_ids;
+
+        const second = await makeImageTool({
+          imageFiles: [],
+          findImageFiles,
+          generatedImages,
+        }).invoke(
+          makeToolCall('stable-diffusion', { prompt: 'a red box', image_ids: [generatedId] }),
+        );
+
+        expect(second.content).not.toContain('could not be loaded');
+        expect(findImageFiles).not.toHaveBeenCalled();
+        expect(axios.post).toHaveBeenLastCalledWith(
+          'http://localhost:7860/sdapi/v1/img2img',
+          expect.objectContaining({
+            init_images: [generatedBytes.toString('base64')],
+            width: 1024,
+            height: 1024,
+          }),
+          expect.any(Object),
+        );
+      });
+
+      it("looks up an image that is not attached among the user's own files", async () => {
+        const findImageFiles = jest.fn().mockResolvedValue([{ ...attached, file_id: 'earlier' }]);
+        const sd = makeImageTool({ imageFiles: [], findImageFiles });
+        await sd.invoke(
+          makeToolCall('stable-diffusion', {
+            prompt: 'p',
+            negative_prompt: '',
+            image_ids: ['earlier'],
+          }),
+        );
+
+        expect(findImageFiles).toHaveBeenCalledWith(
+          ['earlier'],
+          expect.objectContaining({ userId: 'user-1' }),
+        );
+        expect(axios.post.mock.calls[0][0]).toBe('http://localhost:7860/sdapi/v1/img2img');
+      });
+
+      it('reports an image it cannot load instead of generating from text', async () => {
+        const sd = makeImageTool();
+        const result = await sd.invoke(
+          makeToolCall('stable-diffusion', {
+            prompt: 'p',
+            negative_prompt: '',
+            image_ids: ['nope'],
+          }),
+        );
+
+        expect(axios.post).not.toHaveBeenCalled();
+        expect(result.content).toContain('could not be loaded');
+      });
+
+      it('reports image input as unavailable when storage access is not wired', async () => {
+        const sd = new StableDiffusionAPI({ isAgent: true, override: true, userId: 'user-1' });
+        const result = await sd.invoke(
+          makeToolCall('stable-diffusion', {
+            prompt: 'p',
+            negative_prompt: '',
+            image_ids: ['img-1'],
+          }),
+        );
+
+        expect(axios.post).not.toHaveBeenCalled();
+        expect(result.content).toContain('could not be loaded');
+      });
     });
 
     it('invoke() returns ToolMessage with error string in content when API fails', async () => {

@@ -33,6 +33,7 @@ const {
   resolveAgentCodeExecution,
   resolveMCPClientCapabilityProfile,
   setMissingCodeFilesContext,
+  createGeneratedImageRegistry,
 } = require('@librechat/api');
 const {
   AuthType,
@@ -73,7 +74,14 @@ const { primeFiles: primeCodeFiles } = require('~/server/services/Files/Code/pro
 const { loadAuthValues } = require('~/server/services/Tools/credentials');
 const { getMCPServerTools, checkCapability } = require('~/server/services/Config');
 const { getMCPServersRegistry } = require('~/config');
-const { getRoleByName, setMemory, deleteMemory, getFormattedMemories } = require('~/models');
+const {
+  setMemory,
+  deleteMemory,
+  getRoleByName,
+  getUserImageFiles,
+  getFormattedMemories,
+} = require('~/models');
+const { getStrategyFunctions } = require('~/server/services/Files/strategies');
 
 /** @typedef {typeof import('@librechat/agents/langchain/tools').Tool} ToolConstructor */
 /** @typedef {import('@librechat/agents/langchain/tools').Tool} Tool */
@@ -115,6 +123,9 @@ const loadToolWithAuth = (userId, authFields, ToolConstructor, options = {}) => 
 const getAuthFields = (toolKey) => {
   return manifestToolMap[toolKey]?.authConfig.map((auth) => auth.authField) ?? [];
 };
+
+/** Images generated in a request, until the tool-end callback saves them as files. */
+const generatedImages = createGeneratedImageRegistry();
 
 /**
  *
@@ -240,7 +251,13 @@ const loadTools = async ({
     traversaal_search: timeoutOptions,
     tavily_search_results_json: timeoutOptions,
     flux: imageGenOptions,
-    'stable-diffusion': imageGenOptions,
+    'stable-diffusion': {
+      ...imageGenOptions,
+      imageFiles: options.tool_resources?.[EToolResources.image_edit]?.files ?? [],
+      findImageFiles: getUserImageFiles,
+      generatedImages,
+      getStrategyFunctions,
+    },
     gemini_image_gen: imageGenOptions,
   };
 
@@ -248,6 +265,16 @@ const loadTools = async ({
   const toolContextMap = {};
   /** @type {Record<string, string>} */
   const dynamicToolContextMap = {};
+  if (tools.includes('stable-diffusion')) {
+    const toolContext = buildImageToolContext({
+      imageFiles: toolOptions['stable-diffusion'].imageFiles,
+      toolName: 'stable-diffusion',
+      contextDescription: 'image-to-image (img2img)',
+    });
+    if (toolContext) {
+      dynamicToolContextMap['stable-diffusion'] = toolContext;
+    }
+  }
   /**
    * @type {import('@librechat/agents').CodeEnvFile[] | undefined}
    * Captured by the `execute_code` factory when files are primed. Surfaced
