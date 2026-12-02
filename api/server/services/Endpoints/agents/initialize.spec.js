@@ -40,7 +40,11 @@ jest.mock('@librechat/api', () => ({
   ...jest.requireActual('@librechat/api'),
   initializeAgent: (...args) => mockInitializeAgent(...args),
   validateAgentModel: (...args) => mockValidateAgentModel(...args),
-  GenerationJobManager: { setCollectedUsage: jest.fn(), getJobStore: jest.fn() },
+  GenerationJobManager: {
+    setCollectedUsage: jest.fn(),
+    getJobStore: jest.fn(),
+    touchJob: jest.fn(async () => true),
+  },
   getCustomEndpointConfig: jest.fn(),
   createSequentialChainEdges: jest.fn(),
 }));
@@ -623,6 +627,12 @@ describe('initializeClient — processAgent ACL gate', () => {
       streamId: 'conv_1',
       jobCreatedAt: 1234,
     });
+    /** A tool's silent activity refreshes this exact generation, not a newer one. */
+    await capturedToolExecuteOptions.onToolActivity();
+    expect(require('@librechat/api').GenerationJobManager.touchJob).toHaveBeenCalledWith(
+      'conv_1',
+      1234,
+    );
 
     mockLoadToolsForExecution.mockResolvedValue({ loadedTools: [], configurable: {} });
     await capturedToolExecuteOptions.loadTools([], PRIMARY_ID);
@@ -632,6 +642,19 @@ describe('initializeClient — processAgent ACL gate', () => {
         jobCreatedAt: 1234,
       }),
     );
+  });
+
+  it('leaves tool activity unwired without a resumable job to refresh', async () => {
+    mockInitializeAgent.mockResolvedValue(makePrimaryConfig([]));
+
+    await initializeClient({
+      req: makeReq(),
+      res: {},
+      signal: new AbortController().signal,
+      endpointOption: makeEndpointOption(),
+    });
+
+    expect(capturedToolExecuteOptions.onToolActivity).toBeUndefined();
   });
 
   it('publishes event-root activity through the owning child task stream', async () => {
