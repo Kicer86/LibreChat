@@ -9,27 +9,10 @@ const { Tool } = require('@librechat/agents/langchain/tools');
 const { FileContext, ContentTypes } = require('librechat-data-provider');
 const {
   getBasePath,
-  configuredRequestBudget,
-  applySSRFSafeAgentIfDirect,
+  stableDiffusionSchema,
+  prepareStableDiffusionRequest,
 } = require('@librechat/api');
 const paths = require('~/config/paths');
-
-const stableDiffusionJsonSchema = {
-  type: 'object',
-  properties: {
-    prompt: {
-      type: 'string',
-      description:
-        'Detailed keywords to describe the subject, using at least 7 keywords to accurately describe the image, separated by comma',
-    },
-    negative_prompt: {
-      type: 'string',
-      description:
-        'Keywords we want to exclude from the final image, using at least 7 keywords to accurately describe the image, separated by comma',
-    },
-  },
-  required: ['prompt', 'negative_prompt'],
-};
 
 const displayMessage =
   "Stable Diffusion displayed an image. All generated images are already plainly visible, so don't repeat the descriptions in detail. Do not list download links as they are available in the UI already. The user may download the images by clicking on them, but do not mention anything about downloading to the user.";
@@ -55,27 +38,38 @@ class StableDiffusionAPI extends Tool {
       /** @type {uploadImageBuffer} Necessary for output to contain all image metadata. */
       this.uploadImageBuffer = fields.uploadImageBuffer.bind(this);
     }
+    /** @type {MongoFile[]} Images attached to the request, usable as img2img input */
+    this.imageFiles = fields.imageFiles ?? [];
+    /** @type {string | undefined} */
+    this.fileStrategy = fields.fileStrategy;
+    /** Looks up the user's own image files by ID; required for img2img */
+    this.findImageFiles = fields.findImageFiles;
+    /** Storage strategy resolver; required for img2img */
+    this.getStrategyFunctions = fields.getStrategyFunctions;
+    /** @type {import('@librechat/api').GeneratedImageRegistry | undefined} Images generated in this request, before their files are saved */
+    this.generatedImages = fields.generatedImages;
 
     this.name = 'stable-diffusion';
     this.url = fields.SD_WEBUI_URL || this.getServerURL();
     this.isUserProvidedEndpoint = fields.userProvidedAuthFields?.has('SD_WEBUI_URL') === true;
     this.description_for_model = `// Generate images and visuals using text.
 // Guidelines:
-// - ALWAYS use {{"prompt": "7+ detailed keywords", "negative_prompt": "7+ detailed keywords"}} structure for queries.
+// - ALWAYS use {{"prompt": "7+ detailed keywords", "negative_prompt": "7+ detailed keywords"}} structure for queries; "negative_prompt" is optional.
 // - ALWAYS include the markdown url in your final response to show the user: ![caption](${getBasePath()}/images/id.png)
 // - Visually describe the moods, details, structures, styles, and/or proportions of the image. Remember, the focus is on visual attributes.
 // - Craft your input by "showing" and not "telling" the imagery. Think in terms of what you'd want to see in a photograph or a painting.
 // - Here's an example for generating a realistic portrait photo of a man:
 // "prompt":"photo of a man in black clothes, half body, high detailed skin, coastline, overcast weather, wind, waves, 8k uhd, dslr, soft lighting, high quality, film grain, Fujifilm XT3"
 // "negative_prompt":"semi-realistic, cgi, 3d, render, sketch, cartoon, drawing, anime, out of frame, low quality, ugly, mutation, deformed"
+// - To change an existing image instead (img2img), pass its ID in "image_ids" and "denoising_strength" (0-1, how much it may change). img2img redraws the whole image from the prompt, so describe the full result; a color change needs about 0.85.
 // - Generate images only once per human query unless explicitly requested by the user`;
     this.description =
-      "You can generate images using text with 'stable-diffusion'. This tool is exclusively for visual content.";
-    this.schema = stableDiffusionJsonSchema;
+      "You can generate images using text with 'stable-diffusion', or change an existing image (img2img) by passing its ID in image_ids. This tool is exclusively for visual content.";
+    this.schema = stableDiffusionSchema;
   }
 
   static get jsonSchema() {
-    return stableDiffusionJsonSchema;
+    return stableDiffusionSchema;
   }
 
   replaceNewLinesWithSpaces(inputString) {
@@ -109,24 +103,23 @@ class StableDiffusionAPI extends Tool {
   }
 
   async _call(data) {
-    const url = this.url;
     const { prompt, negative_prompt } = data;
-    const payload = {
-      prompt,
-      negative_prompt,
-      cfg_scale: 4.5,
-      steps: 22,
-      width: 1024,
-      height: 1024,
-    };
     let generationResponse;
     try {
-      const requestUrl = `${url}/sdapi/v1/txt2img`;
-      const requestConfig = {
-        ...(this.isUserProvidedEndpoint ? applySSRFSafeAgentIfDirect({}, requestUrl) : {}),
-        ...configuredRequestBudget(this.req?.config, 'imageGenerationMs'),
-      };
-      generationResponse = await axios.post(requestUrl, payload, requestConfig);
+      const request = await prepareStableDiffusionRequest(data, {
+        url: this.url,
+        req: this.req,
+        isUserProvidedEndpoint: this.isUserProvidedEndpoint,
+        imageFiles: this.imageFiles,
+        fileStrategy: this.fileStrategy,
+        findImageFiles: this.findImageFiles,
+        getStrategyFunctions: this.getStrategyFunctions,
+        generatedImages: this.generatedImages,
+      });
+      if ('error' in request) {
+        return this.returnValue(request.error);
+      }
+      generationResponse = await axios.post(request.url, request.payload, request.config);
     } catch (error) {
       logger.error('[StableDiffusion] Error while generating image:', error);
       return this.returnValue('Error making API request.');
@@ -162,13 +155,19 @@ class StableDiffusionAPI extends Tool {
           },
         ];
 
+        /** The saved image keeps this ID, so the model can pass it back in image_ids (img2img). */
+        this.generatedImages?.remember(this.req, {
+          file: { file_id, width: info.width, height: info.height },
+          buffer: Buffer.from(image, 'base64'),
+          mimeType: 'image/png',
+        });
         const response = [
           {
             type: ContentTypes.TEXT,
-            text: displayMessage,
+            text: `${displayMessage}\n\ngenerated_image_id: "${file_id}"`,
           },
         ];
-        return [response, { content }];
+        return [response, { content, file_ids: [file_id] }];
       }
 
       const buffer = Buffer.from(image.split(',', 1)[0], 'base64');
