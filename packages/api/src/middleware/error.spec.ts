@@ -31,6 +31,34 @@ describe('ErrorController', () => {
     mockNext = jest.fn();
   });
 
+  describe('errors after the response was sent', () => {
+    it('logs a failure that follows a finished response without answering again', () => {
+      const res = { ...mockRes, headersSent: true, writableEnded: true } as unknown as Response;
+      const error = new Error('Agent provider execution drain could not be confirmed');
+
+      ErrorController(error, mockReq, res, mockNext);
+
+      expect(res.status).not.toHaveBeenCalled();
+      expect(res.send).not.toHaveBeenCalled();
+      expect(mockNext).not.toHaveBeenCalled();
+      expect(logger.error).toHaveBeenCalledWith(
+        'ErrorController => error after the response was sent',
+        error,
+      );
+    });
+
+    it('hands a failure during an unfinished response to Express to close it', () => {
+      const res = { ...mockRes, headersSent: true, writableEnded: false } as unknown as Response;
+      const error = new Error('stream failed');
+
+      ErrorController(error, mockReq, res, mockNext);
+
+      expect(res.status).not.toHaveBeenCalled();
+      expect(res.send).not.toHaveBeenCalled();
+      expect(mockNext).toHaveBeenCalledWith(error);
+    });
+  });
+
   describe('ValidationError handling', () => {
     it('should handle ValidationError with single error', () => {
       const validationError = {

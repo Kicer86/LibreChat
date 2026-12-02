@@ -291,6 +291,8 @@ export interface StableDiffusionToolContext {
    * for the call's card; a throwing reporter is ignored.
    */
   onProgress?: (progress: ToolProgress) => void;
+  /** Told whenever an sd.cpp status probe proves the bounded generation is still active. */
+  onActivity?: () => void;
 }
 
 export type PreparedStableDiffusionRequest =
@@ -632,6 +634,13 @@ export async function generateStableDiffusionImage(
       logger.debug('[StableDiffusion] Reporting progress failed', error);
     }
   };
+  const reportActivity = () => {
+    try {
+      context.onActivity?.();
+    } catch (error) {
+      logger.debug('[StableDiffusion] Reporting activity failed', error);
+    }
+  };
   /**
    * An sd.cpp image generation, with its progress read from `/sdapi/v1/progress` while it runs
    * when the caller wants it. It runs under the server lock, so that progress is this request's.
@@ -646,6 +655,7 @@ export async function generateStableDiffusionImage(
       probe: sdcppClient(context, AbortSignal.any([signal, watch.signal])).probe,
       signal: watch.signal,
       onProgress: (progress) => report(toToolProgress(progress, request.params.batch_size)),
+      onActivity: reportActivity,
     });
     try {
       return await generate(payload, signal);
@@ -845,6 +855,7 @@ export async function generateStableDiffusionImage(
       signal,
       budgetMs,
       onProgress: (progress) => report(toToolProgress(progress)),
+      onActivity: reportActivity,
     });
     if (job.status === 'rejected') {
       logger.warn(`[StableDiffusion] ${model.id} refused a video request (HTTP ${job.httpStatus})`);

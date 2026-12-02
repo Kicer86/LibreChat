@@ -68,6 +68,12 @@ export const ErrorController = (
     if (!err) {
       return next();
     }
+    /** A sent response cannot take a second status (an Agent run's settlement can fail after
+     *  its reply finished). Log it; an unfinished reply goes to Express, which closes it. */
+    if (res.headersSent) {
+      logger.error('ErrorController => error after the response was sent', err);
+      return res.writableEnded ? undefined : next(err);
+    }
     const error = err as CustomError;
 
     if (

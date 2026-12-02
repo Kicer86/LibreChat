@@ -1378,12 +1378,20 @@ export class InMemoryJobStore implements IJobStoreV2 {
             continue;
           }
           this.parkQueuedSteers(streamId, job, now);
-          if (job.preserveForScheduleReconcile === true) {
+          if (
+            job.preserveForScheduleReconcile === true ||
+            (job.providerExecutionId != null && job.providerDrained === false)
+          ) {
             job.status = 'error';
             job.completedAt = now;
-            job.error = 'Scheduled generation owner became unavailable';
+            job.error =
+              job.preserveForScheduleReconcile === true
+                ? 'Scheduled generation owner became unavailable'
+                : 'Generation timed out';
             job.steersClosed = true;
-            // Cancel the exact local owner before readers can observe retirement.
+            // Cancel the exact local owner before readers can observe retirement. A provider
+            // segment stays retained until its aborted execution can record the drain; deleting
+            // it here would make settlement lose the identity it must fence against.
             this.staleGenerationHandler?.(streamId, job.createdAt);
             retainedRecovered++;
           } else toDelete.push({ streamId, createdAt: job.createdAt });

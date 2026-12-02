@@ -302,6 +302,16 @@ export function createOwnedToolEndHandler(
  */
 export type ToolProgressReporter = (progress: ToolProgress) => void;
 
+/** Reports non-visible activity from a bounded long-running tool operation. */
+export type ToolActivityReporter = () => void;
+
+/**
+ * The shortest gap between two generation refreshes from tool activity. The stale-job
+ * failsafe reaps after 20 minutes of silence, while sd.cpp reports a status read every
+ * second; refreshing on each would write the job store far more often than liveness needs.
+ */
+const TOOL_ACTIVITY_INTERVAL_MS = 30_000;
+
 export interface ToolExecuteOptions {
   /** Host observer, called only after authoring has bound an authorized identity. */
   onSkillAuthored?: (binding: Pick<AuthoredSkillBinding, 'name' | 'id' | 'primed'>) => void;
@@ -430,6 +440,8 @@ export interface ToolExecuteOptions {
    * is; transports without the LibreChat step stream leave it out.
    */
   emitToolProgress?: (event: ToolProgressEvent) => void;
+  /** Refreshes the foreground generation when a bounded tool proves it is still active. */
+  onToolActivity?: () => void | Promise<void>;
   /**
    * Loads a skill by name with ACL constraint (returns full body for injection).
    *
@@ -5697,12 +5709,26 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
     emitAttachment,
     emitPtcProgress,
     emitToolProgress,
+    onToolActivity,
     subagentTasks,
     runFiles,
     ordinaryToolCancellation = false,
     backgroundCompletionResultMaxChars = AGENT_BACKGROUND_COMPLETION_RESULT_MAX_CHARS_DEFAULT,
     provisionFiles,
   } = handlerOptions;
+  /** Shared by this run's calls: the first report refreshes at once, later ones once per interval. */
+  let activityAt: number | undefined;
+  const reportActivity: ToolActivityReporter | undefined =
+    onToolActivity == null
+      ? undefined
+      : () => {
+          const now = Date.now();
+          if (activityAt != null && now - activityAt < TOOL_ACTIVITY_INTERVAL_MS) {
+            return;
+          }
+          activityAt = now;
+          void Promise.resolve(onToolActivity()).catch(() => undefined);
+        };
 
   const handler: EventHandler = {
     handle: async (_event: string, data: ToolExecuteBatchRequest) => {
@@ -7662,6 +7688,9 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         }
                       };
                       toolCallConfig.reportProgress = reportProgress;
+                    }
+                    if (reportActivity) {
+                      toolCallConfig.reportActivity = reportActivity;
                     }
 
                     if (

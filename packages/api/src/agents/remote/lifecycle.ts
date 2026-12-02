@@ -133,6 +133,11 @@ export class AgentExecutionEnrollment {
     return write;
   }
 
+  /** Refreshes this exact generation while bounded provider/tool work is still making progress. */
+  touch(): Promise<boolean> {
+    return this.manager.touchJob(this.runId, this.createdAt);
+  }
+
   async beginProviderExecution(): Promise<void> {
     if (this.providerStarted) {
       throw new Error('Agent provider execution has already started');

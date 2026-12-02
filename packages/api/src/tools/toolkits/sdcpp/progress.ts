@@ -92,6 +92,8 @@ export interface WatchWebuiProgressParams {
   probe: SdcppProbe;
   /** Told each new stage or step; it must not throw. */
   onProgress: (progress: SdcppJobProgress) => void;
+  /** Told after every successful status read; it must not throw. */
+  onActivity?: () => void;
   /** Ends the watch, when the generation it follows has answered. */
   signal: AbortSignal;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -107,6 +109,7 @@ export async function watchWebuiProgress({
   url,
   probe,
   onProgress,
+  onActivity,
   signal,
   sleep = sleepUnlessAborted,
 }: WatchWebuiProgressParams): Promise<void> {
@@ -114,6 +117,9 @@ export async function watchWebuiProgress({
   while (!signal.aborted) {
     try {
       const response = await probe(`${url}/sdapi/v1/progress?skip_current_image=true`);
+      if (response.status === 200 && !signal.aborted) {
+        onActivity?.();
+      }
       const progress = response.status === 200 ? readWebuiProgress(response.data) : undefined;
       if (progress && !signal.aborted && !sameSdcppJobProgress(reported, progress)) {
         reported = progress;

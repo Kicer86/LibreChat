@@ -418,6 +418,7 @@ describe('video job progress', () => {
     ]);
     const clock = fakeClock();
     const reported: SdcppJobProgress[] = [];
+    const onActivity = jest.fn();
     const result = await runSdcppVideoJob({
       url,
       body,
@@ -426,6 +427,7 @@ describe('video job progress', () => {
       signal: new AbortController().signal,
       budgetMs: 60_000,
       onProgress: (progress) => reported.push(progress),
+      onActivity,
       ...clock,
     });
 
@@ -438,6 +440,7 @@ describe('video job progress', () => {
       { stage: 'sampling', pass: 1, completed: 7, total: 8 },
       { stage: 'vae_decode', pass: 1 },
     ]);
+    expect(onActivity).toHaveBeenCalledTimes(8);
   });
 
   it('reads nothing from a job without a readable stage, and drops odd counts', () => {
