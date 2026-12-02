@@ -308,6 +308,13 @@ export type ToolProgressReporter = (progress: ToolProgress) => void;
 /** Reports non-visible activity from a bounded long-running tool operation. */
 export type ToolActivityReporter = () => void;
 
+/**
+ * The shortest gap between two generation refreshes from tool activity. The stale-job
+ * failsafe reaps after 20 minutes of silence, while sd.cpp reports a status read every
+ * second; refreshing on each would write the job store far more often than liveness needs.
+ */
+const TOOL_ACTIVITY_INTERVAL_MS = 30_000;
+
 export interface ToolExecuteOptions {
   /** Host observer, called only after authoring has bound an authorized identity. */
   onSkillAuthored?: (binding: Pick<AuthoredSkillBinding, 'name' | 'id' | 'primed'>) => void;
@@ -5726,6 +5733,19 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
   } = handlerOptions;
   /** Kept by each task this run sends to the background, for the turn that reports it. */
   const trigger = captureTrigger(runContext);
+  /** Shared by this run's calls: the first report refreshes at once, later ones once per interval. */
+  let activityAt: number | undefined;
+  const reportActivity: ToolActivityReporter | undefined =
+    onToolActivity == null
+      ? undefined
+      : () => {
+          const now = Date.now();
+          if (activityAt != null && now - activityAt < TOOL_ACTIVITY_INTERVAL_MS) {
+            return;
+          }
+          activityAt = now;
+          void Promise.resolve(onToolActivity()).catch(() => undefined);
+        };
 
   const handler: EventHandler = {
     handle: async (_event: string, data: ToolExecuteBatchRequest) => {
@@ -7716,10 +7736,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                       };
                       toolCallConfig.reportProgress = reportProgress;
                     }
-                    if (onToolActivity) {
-                      const reportActivity: ToolActivityReporter = () => {
-                        void Promise.resolve(onToolActivity()).catch(() => undefined);
-                      };
+                    if (reportActivity) {
                       toolCallConfig.reportActivity = reportActivity;
                     }
 

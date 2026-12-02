@@ -451,6 +451,33 @@ describe('createToolExecuteHandler', () => {
       });
     });
 
+    it('refreshes the generation at most once per activity interval', async () => {
+      const onToolActivity = jest.fn();
+      const tool = createMockTool('stable-diffusion', []);
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+      tool.invoke.mockImplementation(async (_args: unknown, config: Record<string, unknown>) => {
+        const report = (config.toolCall as Record<string, unknown>).reportActivity as () => void;
+        report();
+        now.mockReturnValue(1_029_999);
+        report();
+        now.mockReturnValue(1_030_000);
+        report();
+        return { content: 'done', artifact: { session_id: 'none', files: [] } };
+      });
+      const handler = createToolExecuteHandler({
+        loadTools: jest.fn(async () => ({ loadedTools: [tool] as never[] })),
+        onToolActivity,
+      });
+
+      try {
+        await invokeHandler(handler, [{ id: 'call_sd', name: 'stable-diffusion', args: {} }]);
+      } finally {
+        now.mockRestore();
+      }
+
+      expect(onToolActivity).toHaveBeenCalledTimes(2);
+    });
+
     it('gives no reporter when the transport cannot show progress', async () => {
       const reported: Array<Record<string, unknown>> = [];
       const handler = createToolExecuteHandler({ loadTools: progressTool(reported) });
