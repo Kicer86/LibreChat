@@ -305,6 +305,9 @@ export function createOwnedToolEndHandler(
  */
 export type ToolProgressReporter = (progress: ToolProgress) => void;
 
+/** Reports non-visible activity from a bounded long-running tool operation. */
+export type ToolActivityReporter = () => void;
+
 export interface ToolExecuteOptions {
   /** Host observer, called only after authoring has bound an authorized identity. */
   onSkillAuthored?: (binding: Pick<AuthoredSkillBinding, 'name' | 'id' | 'primed'>) => void;
@@ -442,6 +445,8 @@ export interface ToolExecuteOptions {
    * is; transports without the LibreChat step stream leave it out.
    */
   emitToolProgress?: (event: ToolProgressEvent) => void;
+  /** Refreshes the foreground generation when a bounded tool proves it is still active. */
+  onToolActivity?: () => void | Promise<void>;
   /**
    * Loads a skill by name with ACL constraint (returns full body for injection).
    *
@@ -5712,6 +5717,7 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
     emitAttachment,
     emitPtcProgress,
     emitToolProgress,
+    onToolActivity,
     subagentTasks,
     runFiles,
     ordinaryToolCancellation = false,
@@ -7709,6 +7715,12 @@ export function createToolExecuteHandler(handlerOptions: ToolExecuteOptions): Ev
                         }
                       };
                       toolCallConfig.reportProgress = reportProgress;
+                    }
+                    if (onToolActivity) {
+                      const reportActivity: ToolActivityReporter = () => {
+                        void Promise.resolve(onToolActivity()).catch(() => undefined);
+                      };
+                      toolCallConfig.reportActivity = reportActivity;
                     }
 
                     if (

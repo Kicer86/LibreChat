@@ -411,7 +411,11 @@ describe('createToolExecuteHandler', () => {
       const tool = createMockTool('stable-diffusion', capturedConfigs);
       tool.invoke.mockImplementation(async (_args: unknown, config: Record<string, unknown>) => {
         const toolCall = config.toolCall as Record<string, unknown>;
-        reported.push({ hasReporter: typeof toolCall.reportProgress === 'function' });
+        reported.push({
+          hasReporter: typeof toolCall.reportProgress === 'function',
+          hasActivityReporter: typeof toolCall.reportActivity === 'function',
+        });
+        (toolCall.reportActivity as (() => void) | undefined)?.();
         (toolCall.reportProgress as ToolProgressReporter | undefined)?.({
           stage: 'sampling',
           completed: 1,
@@ -428,13 +432,16 @@ describe('createToolExecuteHandler', () => {
     it("gives a foreground call a reporter bound to the call's id", async () => {
       const reported: Array<Record<string, unknown>> = [];
       const emitToolProgress = jest.fn();
+      const onToolActivity = jest.fn();
       const handler = createToolExecuteHandler({
         loadTools: progressTool(reported),
         emitToolProgress,
+        onToolActivity,
       });
       await invokeHandler(handler, [{ id: 'call_sd', name: 'stable-diffusion', args: {} }]);
 
-      expect(reported).toEqual([{ hasReporter: true }]);
+      expect(reported).toEqual([{ hasReporter: true, hasActivityReporter: true }]);
+      expect(onToolActivity).toHaveBeenCalledTimes(1);
       expect(emitToolProgress).toHaveBeenCalledWith({
         stage: 'sampling',
         completed: 1,
@@ -448,7 +455,7 @@ describe('createToolExecuteHandler', () => {
       const reported: Array<Record<string, unknown>> = [];
       const handler = createToolExecuteHandler({ loadTools: progressTool(reported) });
       await invokeHandler(handler, [{ id: 'call_sd', name: 'stable-diffusion', args: {} }]);
-      expect(reported).toEqual([{ hasReporter: false }]);
+      expect(reported).toEqual([{ hasReporter: false, hasActivityReporter: false }]);
     });
   });
 

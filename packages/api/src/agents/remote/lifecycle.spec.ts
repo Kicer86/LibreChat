@@ -84,6 +84,18 @@ describe('Agent execution enrollment', () => {
     expect(execution.terminalOutcome).toBe('error');
   });
 
+  it('refreshes the exact running generation when provider work reports activity', async () => {
+    const execution = await enrollAgentExecution(enrollmentParams('provider-activity'), {
+      manager,
+    });
+    const touch = jest.spyOn(manager, 'touchJob');
+
+    await execution.beginProviderExecution();
+
+    await expect(execution.touch()).resolves.toBe(true);
+    expect(touch).toHaveBeenCalledWith(execution.runId, execution.createdAt);
+  });
+
   it.each(['complete', 'signal-only', 'aborted'] as const)(
     'captures %s before default cleanup aborts the runtime signal',
     async (outcome) => {

@@ -60,6 +60,8 @@ export interface RunSdcppVideoJobParams {
   budgetMs: number;
   /** Told where the job is each time that changes; it must not throw. */
   onProgress?: (progress: SdcppJobProgress) => void;
+  /** Told after every successful job-status read; it must not throw. */
+  onActivity?: () => void;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
@@ -264,6 +266,7 @@ export async function runSdcppVideoJob({
   signal,
   budgetMs,
   onProgress,
+  onActivity,
   now = Date.now,
   sleep = sleepUnlessAborted,
 }: RunSdcppVideoJobParams): Promise<SdcppVideoJobResult> {
@@ -293,6 +296,7 @@ export async function runSdcppVideoJob({
 
     for (;;) {
       const job = await readJob(client.probe, jobUrl);
+      onActivity?.();
       if (job.status === 'completed') {
         return { status: 'completed', video: parseClip(job.data) };
       }
