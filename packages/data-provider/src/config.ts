@@ -3036,6 +3036,8 @@ export const outboundTimeoutsSchema = z.object({
   imageGenerationMs: outboundTimeoutMs,
   /** Reading the image generation server's model list when a chat turn starts. */
   imageModelsMs: outboundTimeoutMs,
+  /** Each Stable Diffusion video clip, from sending the job until the clip is ready. */
+  videoGenerationMs: outboundTimeoutMs,
 });
 
 /** Which stable-diffusion.cpp models (server recipe IDs) the `stable-diffusion` tool may use. */
@@ -3049,6 +3051,8 @@ export const stableDiffusionConfigSchema = z
         exclude: z.array(z.string().min(1)).optional(),
         /** Image model used when none is requested and the loaded one is excluded or makes video. */
         defaultImage: z.string().min(1).optional(),
+        /** Video model used when a clip is asked for without a model and the loaded one makes images. */
+        defaultVideo: z.string().min(1).optional(),
       })
       .strict()
       .optional(),
@@ -3063,8 +3067,10 @@ export const stableDiffusionConfigSchema = z
         maxImages: z.number().int().min(1).optional(),
         /** Sampling steps one image may take. */
         maxSteps: z.number().int().min(1).optional(),
-        /** Longest side, in pixels, of a generated image. */
+        /** Longest side, in pixels, of a generated image or video. */
         maxSize: z.number().int().min(64).optional(),
+        /** Frames one video clip may have. */
+        maxFrames: z.number().int().min(1).optional(),
       })
       .strict()
       .optional(),
