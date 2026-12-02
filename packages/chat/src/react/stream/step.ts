@@ -5,6 +5,7 @@ import type {
   EventSubmission,
   SubagentUpdateEvent,
   PtcToolCallEvent,
+  ToolProgressEvent,
 } from 'librechat-data-provider';
 import type { StepEvent, StepEffect, StepContext, StreamState, AnnounceOptions } from '../../core';
 import {
@@ -29,6 +30,7 @@ import {
   MESSAGE_UPDATE_INTERVAL,
 } from '../../core';
 import { ptcTraceByToolCallId, EMPTY_PTC_TRACE, PTC_TRACE_MAX_ENTRIES, ptcTraceKey } from './ptc';
+import { toolProgressByToolCallId, toolProgressKey } from './progress';
 import { phaseReceipts, visitPhaseStamps } from './receipt';
 import { sandboxStartingByToolCallId } from './sandbox';
 
@@ -171,6 +173,48 @@ export function useStepHandler({
     }
     knownSandboxAtomKeys.current.clear();
   }, [sandboxStore]);
+
+  /** Progress atoms this handler set, by tool-call id, so completion clears only its own. */
+  const knownProgressAtomKeys = useRef(new Map<string, Set<string>>());
+  const progressStore = useStore();
+  const setToolProgress = useCallback(
+    (event: ToolProgressEvent, parentMessageId: string): void => {
+      const { tool_call_id: toolCallId, runId: _runId, ...progress } = event;
+      /** Without a response message there is no card to scope the report to. */
+      if (!toolCallId || !parentMessageId) {
+        return;
+      }
+      const key = toolProgressKey(parentMessageId, toolCallId);
+      const keys = knownProgressAtomKeys.current.get(toolCallId) ?? new Set<string>();
+      keys.add(key);
+      knownProgressAtomKeys.current.set(toolCallId, keys);
+      progressStore.set(toolProgressByToolCallId(key), progress);
+    },
+    [progressStore],
+  );
+
+  const clearToolProgress = useCallback(
+    (toolCallId?: string | null): void => {
+      const keys = toolCallId ? knownProgressAtomKeys.current.get(toolCallId) : undefined;
+      if (!toolCallId || !keys) {
+        return;
+      }
+      knownProgressAtomKeys.current.delete(toolCallId);
+      for (const key of keys) {
+        progressStore.set(toolProgressByToolCallId(key), null);
+      }
+    },
+    [progressStore],
+  );
+
+  const resetProgressAtoms = useCallback((): void => {
+    for (const keys of knownProgressAtomKeys.current.values()) {
+      for (const key of keys) {
+        progressStore.set(toolProgressByToolCallId(key), null);
+      }
+    }
+    knownProgressAtomKeys.current.clear();
+  }, [progressStore]);
 
   /** PTC tool call ids with a live trace, so the atoms can be released. */
   const knownPtcAtomKeys = useRef(new Set<string>());
@@ -319,6 +363,10 @@ export function useStepHandler({
             break;
           case 'sandbox-settled':
             clearSandboxStarting(effect.toolCallId);
+            clearToolProgress(effect.toolCallId);
+            break;
+          case 'tool-progress':
+            setToolProgress(effect.event, effect.parentMessageId);
             break;
           case 'skill-authored':
             onSkillAuthoringComplete?.();
@@ -339,6 +387,8 @@ export function useStepHandler({
       announcePolite,
       setSandboxStarting,
       clearSandboxStarting,
+      setToolProgress,
+      clearToolProgress,
       onSkillAuthoringComplete,
       applyPtcToolCall,
       applySubagentProgress,
@@ -422,6 +472,7 @@ export function useStepHandler({
      *  interrupted cold boot can't leak a stale "starting" label onto a
      *  later tool call that reuses the same id (e.g. `call_0`). */
     resetSandboxAtoms();
+    resetProgressAtoms();
     /** Intentionally NOT calling `resetSubagentAtoms()` here: users need
      *  to be able to reopen the SubagentCall dialog after completion to
      *  audit what the child did. `resetSubagentAtoms` is returned below
@@ -430,7 +481,13 @@ export function useStepHandler({
      *  persisted `subagent_content` takes over for historical messages
      *  once the conversation is saved, and we prevent unbounded
      *  atomFamily growth across multi-conversation sessions. */
-  }, [cancelPendingDeltaFlush, clearPhaseReceipts, closeParentSubagentStreams, resetSandboxAtoms]);
+  }, [
+    cancelPendingDeltaFlush,
+    clearPhaseReceipts,
+    closeParentSubagentStreams,
+    resetSandboxAtoms,
+    resetProgressAtoms,
+  ]);
 
   /**
    * Sync a message into the step handler's streaming copy.

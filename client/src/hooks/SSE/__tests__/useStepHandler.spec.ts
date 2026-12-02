@@ -34,6 +34,7 @@ import type {
 import type { ActiveSubagentPanel } from '@librechat/chat/react';
 import type { PtcTrace, PtcTraceEntry } from '~/common';
 import { ptcTraceByToolCallId, ptcTraceKey, PTC_TRACE_MAX_ENTRIES } from '~/hooks/SSE/ptc';
+import { toolProgressByToolCallId, toolProgressKey } from '~/hooks/SSE/progress';
 import { sandboxStartingByToolCallId } from '~/hooks/SSE/sandbox';
 import { IsolatedAtomStore } from 'test/harness';
 
@@ -2516,6 +2517,133 @@ describe('useStepHandler', () => {
         expect(result.current.starting).toBe(false);
       },
     );
+  });
+
+  describe('tool progress', () => {
+    const wrapper = ({ children }: React.PropsWithChildren) =>
+      React.createElement(RecoilRoot, null, React.createElement(IsolatedAtomStore, null, children));
+
+    it.each(['completed', 'cleanup'] as const)(
+      'keeps the latest report and clears it on %s',
+      (terminal) => {
+        mockGetMessages.mockReturnValue([createResponseMessage()]);
+        const { result } = renderHook(
+          () => ({
+            ...useStepHandler(createHookParams()),
+            progress: useAtomValue(
+              toolProgressByToolCallId(toolProgressKey('run-1', 'tool-call-1')),
+            ),
+          }),
+          { wrapper },
+        );
+        const submission = createSubmission();
+        expect(result.current.progress).toBeNull();
+        act(() => {
+          result.current.stepHandler(
+            { event: StepEvents.ON_RUN_STEP, data: createToolCallRunStep() },
+            submission,
+          );
+          for (const completed of [1, 2]) {
+            result.current.stepHandler(
+              {
+                event: StepEvents.ON_TOOL_PROGRESS,
+                data: {
+                  tool_call_id: 'tool-call-1',
+                  runId: 'run-1',
+                  stage: 'sampling',
+                  completed,
+                  total: 4,
+                },
+              },
+              submission,
+            );
+          }
+        });
+        expect(result.current.progress).toEqual({ stage: 'sampling', completed: 2, total: 4 });
+        act(() => {
+          if (terminal === 'cleanup') {
+            result.current.clearStepMaps();
+            return;
+          }
+          result.current.stepHandler(
+            {
+              event: StepEvents.ON_RUN_STEP_COMPLETED,
+              data: {
+                result: {
+                  id: 'step-tool-1',
+                  index: 0,
+                  tool_call: {
+                    id: 'tool-call-1',
+                    name: 'test_tool',
+                    args: '{}',
+                    output: 'done',
+                    type: ToolCallTypes.TOOL_CALL,
+                  },
+                } as Agents.ToolEndEvent,
+              },
+            },
+            submission,
+          );
+        });
+        expect(result.current.progress).toBeNull();
+      },
+    );
+  });
+
+  describe('tool progress across runs', () => {
+    const wrapper = ({ children }: React.PropsWithChildren) =>
+      React.createElement(RecoilRoot, null, React.createElement(IsolatedAtomStore, null, children));
+    const report = (runId: string | undefined, completed: number) => ({
+      event: StepEvents.ON_TOOL_PROGRESS as const,
+      data: {
+        tool_call_id: 'call_0',
+        ...(runId && { runId }),
+        stage: 'sampling',
+        completed,
+        total: 20,
+      },
+    });
+
+    it('keeps two runs reusing a call id apart, and one run clearing only its own', () => {
+      mockGetMessages.mockReturnValue([createResponseMessage()]);
+      const { result } = renderHook(
+        () => ({
+          first: useStepHandler(createHookParams()),
+          second: useStepHandler(createHookParams()),
+          a: useAtomValue(toolProgressByToolCallId(toolProgressKey('response-A', 'call_0'))),
+          b: useAtomValue(toolProgressByToolCallId(toolProgressKey('response-B', 'call_0'))),
+        }),
+        { wrapper },
+      );
+      const submission = createSubmission();
+      act(() => {
+        result.current.first.stepHandler(report('response-A', 10), submission);
+        result.current.second.stepHandler(report('response-B', 2), submission);
+      });
+      expect(result.current.a).toEqual({ stage: 'sampling', completed: 10, total: 20 });
+      expect(result.current.b).toEqual({ stage: 'sampling', completed: 2, total: 20 });
+
+      act(() => {
+        result.current.first.clearStepMaps();
+      });
+      expect(result.current.a).toBeNull();
+      expect(result.current.b).toEqual({ stage: 'sampling', completed: 2, total: 20 });
+    });
+
+    it('drops a report that names no run, which no card can be matched to', () => {
+      mockGetMessages.mockReturnValue([createResponseMessage()]);
+      const { result } = renderHook(
+        () => ({
+          handler: useStepHandler(createHookParams()),
+          unscoped: useAtomValue(toolProgressByToolCallId(toolProgressKey('', 'call_0'))),
+        }),
+        { wrapper },
+      );
+      act(() => {
+        result.current.handler.stepHandler(report(undefined, 5), createSubmission());
+      });
+      expect(result.current.unscoped).toBeNull();
+    });
   });
 
   describe('on_run_step_completed event', () => {
