@@ -2,11 +2,11 @@ import type { TFile } from 'librechat-data-provider';
 import type { ImageInput } from './images';
 import {
   sdcppSizeTarget,
-  fitStableDiffusionSize,
   buildStableDiffusionRequest,
-  detectStableDiffusionBackend,
+  detectStableDiffusionServer,
   clearStableDiffusionBackendCache,
 } from './stableDiffusion';
+import { fitStableDiffusionSize } from './stableDiffusionParams';
 
 const capabilities = { current_mode: 'img_gen', defaults: { width: 1024, height: 1024 } };
 
@@ -45,8 +45,11 @@ describe('sdcppSizeTarget', () => {
 });
 
 describe('buildStableDiffusionRequest', () => {
-  it('builds the unchanged txt2img request without an image', () => {
-    expect(buildStableDiffusionRequest({ prompt: 'a cat', negative_prompt: 'blur' })).toEqual({
+  it('builds a WebUI txt2img request with the WebUI CFG scale and the resolved settings', () => {
+    const settings = { width: 1024, height: 1024, steps: 22 };
+    expect(
+      buildStableDiffusionRequest({ prompt: 'a cat', negative_prompt: 'blur', settings }),
+    ).toEqual({
       path: '/sdapi/v1/txt2img',
       payload: {
         prompt: 'a cat',
@@ -59,12 +62,13 @@ describe('buildStableDiffusionRequest', () => {
     });
   });
 
-  it('builds an img2img request sized like the input image', () => {
+  it('builds an img2img request with the input image and denoising strength', () => {
     const { path, payload } = buildStableDiffusionRequest({
       prompt: 'as a watercolor',
       negative_prompt: '',
       image: input(1600, 900),
       denoising_strength: 0.4,
+      settings: { width: 1024, height: 576 },
     });
     expect(path).toBe('/sdapi/v1/img2img');
     expect(payload).toMatchObject({
@@ -76,39 +80,51 @@ describe('buildStableDiffusionRequest', () => {
     });
   });
 
-  it('leaves the denoising strength and unknown sizes to the server defaults', () => {
+  it('leaves the denoising strength to the server default', () => {
     const { payload } = buildStableDiffusionRequest({ prompt: 'x', image: input() });
     expect(payload).not.toHaveProperty('denoising_strength');
-    expect(payload).toMatchObject({ width: 1024, height: 1024 });
   });
 
-  it('leaves the txt2img size to the stable-diffusion.cpp recipe, with fixed steps and CFG scale', () => {
+  it('leaves CFG scale to the stable-diffusion.cpp model default', () => {
     expect(buildStableDiffusionRequest({ prompt: 'a cat', backend: 'sdcpp' })).toEqual({
       path: '/sdapi/v1/txt2img',
-      payload: { prompt: 'a cat', cfg_scale: 4.5, steps: 22 },
+      payload: { prompt: 'a cat' },
     });
   });
 
-  it('sends the WebUI txt2img size to a server not identified yet', () => {
+  it('sends the WebUI CFG scale to a server not identified yet', () => {
     expect(buildStableDiffusionRequest({ prompt: 'a cat', backend: 'unknown' })).toEqual({
       path: '/sdapi/v1/txt2img',
-      payload: { prompt: 'a cat', cfg_scale: 4.5, steps: 22, width: 1024, height: 1024 },
+      payload: { prompt: 'a cat', cfg_scale: 4.5 },
     });
   });
 
-  it('still fits img2img to the input image on stable-diffusion.cpp', () => {
-    const { payload } = buildStableDiffusionRequest({
-      prompt: 'x',
-      image: input(900, 1600),
-      backend: 'sdcpp',
+  it('sends the resolved size and steps in place of those asked for', () => {
+    const params = { steps: 8, cfg_scale: 1, seed: 42, sampler_name: 'euler_a', width: 500 };
+    expect(
+      buildStableDiffusionRequest({
+        prompt: 'a cat',
+        backend: 'sdcpp',
+        params,
+        settings: { width: 512, steps: 8 },
+      }).payload,
+    ).toEqual({
+      prompt: 'a cat',
+      negative_prompt: undefined,
+      cfg_scale: 1,
+      steps: 8,
+      seed: 42,
+      sampler_name: 'euler_a',
+      width: 512,
     });
-    expect(payload).toMatchObject({ width: 576, height: 1024, cfg_scale: 4.5, steps: 22 });
   });
 });
 
-describe('detectStableDiffusionBackend', () => {
+describe('detectStableDiffusionServer', () => {
   const url = 'http://sd.local:7860';
   const probe = jest.fn();
+  const detectStableDiffusionBackend = async (...args: [string, typeof probe, number]) =>
+    (await detectStableDiffusionServer(...args)).backend;
 
   beforeEach(() => {
     clearStableDiffusionBackendCache();
@@ -121,6 +137,26 @@ describe('detectStableDiffusionBackend', () => {
     await expect(detectStableDiffusionBackend(url, probe, 1000)).resolves.toBe('sdcpp');
     expect(probe).toHaveBeenCalledTimes(1);
     expect(probe).toHaveBeenCalledWith(`${url}/sdcpp/v1/capabilities`);
+  });
+
+  it("keeps the server's samplers, schedulers and limits with the detected backend", async () => {
+    probe.mockResolvedValue({
+      status: 200,
+      data: {
+        ...capabilities,
+        samplers: ['euler', 'euler_a'],
+        schedulers: ['karras'],
+        limits: { min_width: 64, max_width: 4096, max_batch_count: 8 },
+      },
+    });
+    await expect(detectStableDiffusionServer(url, probe, 0)).resolves.toEqual({
+      backend: 'sdcpp',
+      capabilities: {
+        samplers: ['euler', 'euler_a'],
+        schedulers: ['karras'],
+        limits: { minWidth: 64, maxWidth: 4096, maxBatchCount: 8 },
+      },
+    });
   });
 
   it('treats a missing endpoint as another WebUI server and asks again after the TTL', async () => {

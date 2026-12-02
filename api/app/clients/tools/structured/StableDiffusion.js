@@ -5,11 +5,12 @@ const sharp = require('sharp');
 const { v4: uuidv4 } = require('uuid');
 const { logger } = require('@librechat/data-schemas');
 const { Tool } = require('@librechat/agents/langchain/tools');
-const { FileContext, ContentTypes } = require('librechat-data-provider');
+const { FileContext } = require('librechat-data-provider');
 const {
   getBasePath,
   stableDiffusionSchema,
   generateStableDiffusionImage,
+  buildStableDiffusionAgentOutput,
 } = require('@librechat/api');
 const paths = require('~/config/paths');
 
@@ -64,6 +65,7 @@ class StableDiffusionAPI extends Tool {
 // "negative_prompt":"semi-realistic, cgi, 3d, render, sketch, cartoon, drawing, anime, out of frame, low quality, ugly, mutation, deformed"
 // - To change an existing image instead (img2img), pass its ID in "image_ids" and "denoising_strength" (0-1, how much it may change). img2img redraws the whole image from the prompt, so describe the full result; a color change needs about 0.85.
 // - When the tool context lists image models, set "model" only if another model suits the request better than the loaded one; loading a model takes extra time.
+// - "width", "height", "steps", "cfg_scale", "seed", "count", "sampler" and "scheduler" are optional; omit them unless the user asks for a size, a format, a seed or other settings, since each model has suitable defaults. To make a variation of an earlier image, reuse its seed and change the prompt or settings.
 // - Generate images only once per human query unless explicitly requested by the user`;
     this.description =
       "You can generate images using text with 'stable-diffusion', or change an existing image (img2img) by passing its ID in image_ids. This tool is exclusively for visual content.";
@@ -126,6 +128,17 @@ class StableDiffusionAPI extends Tool {
       logger.error('[StableDiffusion] Error while generating image:', error);
       return this.returnValue('Error making API request.');
     }
+    if (this.isAgent) {
+      return buildStableDiffusionAgentOutput({
+        data: generation.data,
+        model: generation.model,
+        displayMessage,
+        createFileId: uuidv4,
+        req: this.req,
+        generatedImages: this.generatedImages,
+      });
+    }
+
     const image = generation.data.images[0];
 
     /** @type {{ height: number, width: number, seed: number, infotexts: string[] }} */
@@ -147,33 +160,6 @@ class StableDiffusionAPI extends Tool {
     }
 
     try {
-      if (this.isAgent) {
-        const content = [
-          {
-            type: ContentTypes.IMAGE_URL,
-            image_url: {
-              url: `data:image/png;base64,${image}`,
-            },
-          },
-        ];
-
-        /** The saved image keeps this ID, so the model can pass it back in image_ids (img2img). */
-        this.generatedImages?.remember(this.req, {
-          file: { file_id, width: info.width, height: info.height },
-          buffer: Buffer.from(image, 'base64'),
-          mimeType: 'image/png',
-        });
-        const response = [
-          {
-            type: ContentTypes.TEXT,
-            text: `${displayMessage}\n\ngenerated_image_id: "${file_id}"${
-              generation.model ? `\nmodel: "${generation.model}"` : ''
-            }`,
-          },
-        ];
-        return [response, { content, file_ids: [file_id] }];
-      }
-
       const buffer = Buffer.from(image.split(',', 1)[0], 'base64');
       if (this.returnMetadata && this.uploadImageBuffer && this.req) {
         const file = await this.uploadImageBuffer({

@@ -4,9 +4,18 @@ import type { AppConfig } from '@librechat/data-schemas';
 import type { TFile } from 'librechat-data-provider';
 import type { AxiosRequestConfig } from 'axios';
 import type {
-  SdcppModelCheck,
-  SdcppModelStatus,
+  StableDiffusionSettingsRequest,
+  StableDiffusionParamsInput,
+  StableDiffusionSizeTarget,
+  StableDiffusionSettings,
+  StableDiffusionDefaults,
+  StableDiffusionParams,
+} from './stableDiffusionParams';
+import type {
   SdcppCatalogLookup,
+  SdcppCapabilities,
+  SdcppModelStatus,
+  SdcppModelCheck,
   SdcppProbe,
   SdcppModel,
   SdcppPost,
@@ -28,32 +37,21 @@ import {
   formatSdcppModels,
   withSdcppServerLock,
   verifySdcppModel,
+  parseSdcppCapabilities,
+  parseSdcppDefaults,
 } from './sdcpp';
+import {
+  IMAGE_SIZE,
+  SIZE_MULTIPLE,
+  WEBUI_GENERATION_DEFAULTS,
+  checkStableDiffusionParams,
+  resolveStableDiffusionSettings,
+} from './stableDiffusionParams';
 import { configuredRequestBudget, getOutboundTimeoutMs } from '~/utils/timeouts';
 import { applySSRFSafeAgentIfDirect } from '~/auth/agent';
 import { buildImageToolContext } from './imageContext';
 import { createDistributedLock } from '~/cache/lock';
 import { loadImageInputs } from './images';
-
-/** Longest side of a generated image (txt2img renders a square of this size). */
-const IMAGE_SIZE = 1024;
-/** img2img dimensions are rounded to this multiple, which every common model accepts. */
-const SIZE_MULTIPLE = 64;
-
-/**
- * Sent to every server. sd-server renders omitted steps and CFG scale with its general defaults
- * (20 steps, CFG 1), not the loaded recipe's, which suits few models.
- */
-const GENERATION_DEFAULTS = {
-  cfg_scale: 4.5,
-  steps: 22,
-};
-
-/** The txt2img size for other WebUI servers, which fall back to SD 1.5-era 512² without it. */
-const WEBUI_IMAGE_SIZE = {
-  width: IMAGE_SIZE,
-  height: IMAGE_SIZE,
-};
 
 /**
  * The server behind `SD_WEBUI_URL`. stable-diffusion.cpp's `sd-server` renders an omitted txt2img
@@ -66,10 +64,19 @@ export type StableDiffusionBackend = 'sdcpp' | 'webui' | 'unknown';
 /** How long a detected backend is reused before the server is asked again. */
 const BACKEND_CACHE_TTL_MS = 5 * 60 * 1000;
 const BACKEND_CACHE_MAX_ENTRIES = 100;
-const backendCache = new Map<string, { backend: StableDiffusionBackend; expiresAt: number }>();
+const backendCache = new Map<string, { server: StableDiffusionServer; expiresAt: number }>();
 
 /** Fetches a URL, resolving with any HTTP status; rejects only when no response arrived. */
 export type StableDiffusionProbe = (url: string) => Promise<{ status: number; data: unknown }>;
+
+/** The detected backend, and for stable-diffusion.cpp what its generations accept. */
+export type StableDiffusionServer =
+  | { backend: 'sdcpp'; capabilities: SdcppCapabilities }
+  | { backend: 'webui' }
+  | { backend: 'unknown' };
+
+const WEBUI_SERVER: StableDiffusionServer = { backend: 'webui' };
+const UNKNOWN_SERVER: StableDiffusionServer = { backend: 'unknown' };
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value != null && typeof value === 'object' && !Array.isArray(value);
@@ -80,7 +87,7 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
  * while no model is loaded (a server started with only `--model-dir`). A proxy or
  * another server answering the route with arbitrary JSON (`{}`, `[]`, an error object) is not.
  */
-export function isStableDiffusionCppCapabilities(data: unknown): boolean {
+export function isStableDiffusionCppCapabilities(data: unknown): data is Record<string, unknown> {
   return (
     isPlainObject(data) && typeof data.current_mode === 'string' && isPlainObject(data.defaults)
   );
@@ -88,21 +95,22 @@ export function isStableDiffusionCppCapabilities(data: unknown): boolean {
 
 /**
  * Detects whether `url` is served by stable-diffusion.cpp, which answers
- * `/sdcpp/v1/capabilities`. A definite answer (the contract, or any other non-5xx response) is
- * cached per URL. When the probe fails (no response, or 5xx), the last answer for the URL is
- * kept even if it expired, so a brief outage of the probe route does not change a known
- * sd-server's generation parameters; the next call asks again. A URL never answered before is
- * `unknown`: it gets WebUI's fixed parameters, which work on every server, while omitting them on
- * a WebUI server would render with its SD 1.5-era defaults.
+ * `/sdcpp/v1/capabilities`, and reads its samplers, schedulers and limits from the same answer.
+ * A definite answer (the contract, or any other non-5xx response) is cached per URL. When the
+ * probe fails (no response, or 5xx), the last answer for the URL is kept even if it expired, so a
+ * brief outage of the probe route does not change a known sd-server's generation parameters; the
+ * next call asks again. A URL never answered before is `unknown`: it gets WebUI's fixed
+ * parameters, which work on every server, while omitting them on a WebUI server would render
+ * with its SD 1.5-era defaults.
  */
-export async function detectStableDiffusionBackend(
+export async function detectStableDiffusionServer(
   url: string,
   probe: StableDiffusionProbe,
   now: number = Date.now(),
-): Promise<StableDiffusionBackend> {
+): Promise<StableDiffusionServer> {
   const cached = backendCache.get(url);
   if (cached && cached.expiresAt > now) {
-    return cached.backend;
+    return cached.server;
   }
 
   let response: Awaited<ReturnType<StableDiffusionProbe>> | undefined;
@@ -112,16 +120,18 @@ export async function detectStableDiffusionBackend(
     response = undefined;
   }
   if (!response || response.status >= 500) {
-    return cached?.backend ?? 'unknown';
+    return cached?.server ?? UNKNOWN_SERVER;
   }
 
-  const backend: StableDiffusionBackend =
-    response.status === 200 && isStableDiffusionCppCapabilities(response.data) ? 'sdcpp' : 'webui';
+  const server: StableDiffusionServer =
+    response.status === 200 && isStableDiffusionCppCapabilities(response.data)
+      ? { backend: 'sdcpp', capabilities: parseSdcppCapabilities(response.data) }
+      : WEBUI_SERVER;
   if (!cached && backendCache.size >= BACKEND_CACHE_MAX_ENTRIES) {
     backendCache.clear();
   }
-  backendCache.set(url, { backend, expiresAt: now + BACKEND_CACHE_TTL_MS });
-  return backend;
+  backendCache.set(url, { server, expiresAt: now + BACKEND_CACHE_TTL_MS });
+  return server;
 }
 
 /** Forgets detected backends (for tests). */
@@ -138,39 +148,16 @@ export interface StableDiffusionRequestParams {
   denoising_strength?: number;
   /** Defaults to `webui`, which sends this tool's fixed generation parameters. */
   backend?: StableDiffusionBackend;
+  /** Checked generation settings (`checkStableDiffusionParams`); each one given replaces a default. */
+  params?: StableDiffusionParams;
+  /** The size and steps to send (`resolveStableDiffusionSettings`), in place of those in `params`. */
+  settings?: StableDiffusionSettings;
 }
 
 export interface StableDiffusionRequest {
   /** Path on the Stable Diffusion WebUI-compatible API (`/sdapi/v1/...`). */
   path: '/sdapi/v1/txt2img' | '/sdapi/v1/img2img';
   payload: Record<string, unknown>;
-}
-
-/** The size img2img renders at: the longest side, and the multiple both sides round to. */
-export interface StableDiffusionSizeTarget {
-  longestSide: number;
-  multiple: number;
-}
-
-const DEFAULT_SIZE_TARGET: StableDiffusionSizeTarget = {
-  longestSide: IMAGE_SIZE,
-  multiple: SIZE_MULTIPLE,
-};
-
-/**
- * Scales an image's size so its longest side is `target.longestSide`, keeping the aspect ratio,
- * with both sides rounded to `target.multiple`. img2img renders at this size, so the result keeps
- * the shape of the input instead of being squeezed into the txt2img square.
- */
-export function fitStableDiffusionSize(
-  width: number,
-  height: number,
-  { longestSide, multiple }: StableDiffusionSizeTarget = DEFAULT_SIZE_TARGET,
-): { width: number; height: number } {
-  const scale = longestSide / Math.max(width, height);
-  const fit = (side: number) =>
-    Math.max(multiple, Math.round((side * scale) / multiple) * multiple);
-  return { width: fit(width), height: fit(height) };
 }
 
 /**
@@ -183,10 +170,36 @@ export function sdcppSizeTarget(model: SdcppModel): StableDiffusionSizeTarget {
   return { longestSide: recipeSide > 0 ? recipeSide : IMAGE_SIZE, multiple: model.sizeMultiple };
 }
 
+/** The sampling settings a stable-diffusion.cpp recipe renders with, as request fields. */
+export type SdcppRecipeSampling = Pick<
+  StableDiffusionParams,
+  'cfg_scale' | 'sampler_name' | 'scheduler'
+>;
+
+/**
+ * The recipe's CFG scale, sampler and scheduler for the settings the call left out. sd-server
+ * renders with its general defaults (CFG 1, `euler`) instead of the loaded recipe's, which suits
+ * few models (SDXL wants a CFG near 5), so the request carries them.
+ */
+export function sdcppRecipeSampling(
+  model: SdcppModel | undefined,
+  params: StableDiffusionParams,
+): SdcppRecipeSampling {
+  if (!model) {
+    return {};
+  }
+  return {
+    ...(params.cfg_scale == null && model.cfgScale != null && { cfg_scale: model.cfgScale }),
+    ...(params.sampler_name == null && model.sampler && { sampler_name: model.sampler }),
+    ...(params.scheduler == null && model.scheduler && { scheduler: model.scheduler }),
+  };
+}
+
 /**
  * Builds a Stable Diffusion WebUI API request (`txt2img`, or `img2img` when an image is given).
  * The same API is served by AUTOMATIC1111, Forge and stable-diffusion.cpp's `sd-server`; for the
- * latter, the txt2img size is left to the loaded recipe.
+ * latter, CFG scale is left to the loaded model's default unless the calling model set it, and
+ * the size and steps are those `settings` gives.
  */
 export function buildStableDiffusionRequest({
   prompt,
@@ -194,19 +207,19 @@ export function buildStableDiffusionRequest({
   image,
   denoising_strength,
   backend = 'webui',
+  params = {},
+  settings = {},
 }: StableDiffusionRequestParams): StableDiffusionRequest {
-  const payload: Record<string, unknown> = { prompt, negative_prompt, ...GENERATION_DEFAULTS };
+  const { width: _width, height: _height, steps: _steps, ...rest } = params;
+  const payload: Record<string, unknown> = { prompt, negative_prompt };
   if (backend !== 'sdcpp') {
-    Object.assign(payload, WEBUI_IMAGE_SIZE);
+    payload.cfg_scale = WEBUI_GENERATION_DEFAULTS.cfg_scale;
   }
+  Object.assign(payload, rest, settings);
   if (!image) {
     return { path: '/sdapi/v1/txt2img', payload };
   }
 
-  const { width, height } = image.file;
-  if (width && height) {
-    Object.assign(payload, fitStableDiffusionSize(width, height));
-  }
   payload.init_images = [image.buffer.toString('base64')];
   if (denoising_strength != null) {
     payload.denoising_strength = denoising_strength;
@@ -218,7 +231,8 @@ export function buildStableDiffusionRequest({
 export const STABLE_DIFFUSION_IMAGE_NOT_LOADED =
   'The image to change could not be loaded. Use the ID of an image attached to this request or generated earlier.';
 
-export interface StableDiffusionToolInput {
+/** What the calling model passes besides the generation settings. */
+export interface StableDiffusionImageInput {
   prompt: string;
   negative_prompt?: string;
   image_ids?: string[];
@@ -226,6 +240,8 @@ export interface StableDiffusionToolInput {
   /** stable-diffusion.cpp model (recipe ID) to generate with; omitted, the loaded one is kept. */
   model?: string;
 }
+
+export type StableDiffusionToolInput = StableDiffusionImageInput & StableDiffusionParamsInput;
 
 /** What the `stable-diffusion` tool is created with, from the server's wiring. */
 export interface StableDiffusionToolContext {
@@ -263,6 +279,13 @@ export type PreparedStableDiffusionRequest =
       backend: StableDiffusionBackend;
       /** The input image, for img2img. */
       image?: ImageInput;
+      /**
+       * What the size and steps are resolved from. On stable-diffusion.cpp `payload` has neither:
+       * they depend on the model that renders it.
+       */
+      settings: StableDiffusionSettingsRequest;
+      /** The checked settings; on stable-diffusion.cpp the recipe fills in the sampling ones left out. */
+      params: StableDiffusionParams;
     };
 
 /** Axios config for a request to `requestUrl`, SSRF-guarded when the user set the URL. */
@@ -297,9 +320,10 @@ async function loadInputImage(
 
 /**
  * Turns the tool's input into the generation request: loads the image to change (img2img),
- * detects the backend, and builds the payload and the HTTP config. The probe gets the `toolsMs`
- * budget; both it and the generation go through the SSRF guard for a user-provided URL, which
- * throws for a blocked address.
+ * detects the backend, checks the generation settings against the limits, and builds the payload
+ * and the HTTP config. A WebUI payload is complete; a stable-diffusion.cpp one gets its size and
+ * steps once the model is known. The probe gets the `toolsMs` budget; both it and the generation
+ * go through the SSRF guard for a user-provided URL, which throws for a blocked address.
  */
 export async function prepareStableDiffusionRequest(
   input: StableDiffusionToolInput,
@@ -314,7 +338,7 @@ export async function prepareStableDiffusionRequest(
   }
 
   const appConfig = context.req?.config;
-  const backend = await detectStableDiffusionBackend(context.url, (probeUrl) =>
+  const server = await detectStableDiffusionServer(context.url, (probeUrl) =>
     axios.get(
       probeUrl,
       stableDiffusionRequestConfig(context, probeUrl, {
@@ -323,16 +347,42 @@ export async function prepareStableDiffusionRequest(
       }),
     ),
   );
+  const { backend } = server;
+  const check = checkStableDiffusionParams(input, {
+    limits: appConfig?.stableDiffusion?.limits,
+    ...(server.backend === 'sdcpp' && { capabilities: server.capabilities }),
+  });
+  if (!check.ok) {
+    return { error: check.error.message };
+  }
+  const settings: StableDiffusionSettingsRequest = {
+    backend,
+    image: image?.file,
+    width: check.value.width,
+    height: check.value.height,
+    steps: check.value.steps,
+    bounds: check.bounds,
+  };
+  let resolved: StableDiffusionSettings = {};
+  if (backend !== 'sdcpp') {
+    const result = resolveStableDiffusionSettings(settings);
+    if (!result.ok) {
+      return { error: result.error.message };
+    }
+    resolved = result.value;
+  }
   const { path, payload } = buildStableDiffusionRequest({
     prompt: input.prompt,
     negative_prompt: input.negative_prompt,
     image,
     denoising_strength: input.denoising_strength,
     backend,
+    params: check.value,
+    settings: resolved,
   });
   const url = `${context.url}${path}`;
   const config = stableDiffusionRequestConfig(context, url, {});
-  return { url, payload, config, backend, ...(image && { image }) };
+  return { url, payload, config, backend, settings, params: check.value, ...(image && { image }) };
 }
 
 /**
@@ -427,6 +477,28 @@ function sdcppClient(
 }
 
 /**
+ * The loaded model's default size and steps, from `/sdcpp/v1/capabilities`; empty when the server
+ * does not answer with them. A request stopped by `signal` still fails.
+ */
+async function readSdcppDefaults(
+  context: StableDiffusionToolContext,
+  signal: AbortSignal,
+): Promise<StableDiffusionDefaults> {
+  try {
+    const response = await sdcppClient(context, signal).probe(
+      `${context.url}/sdcpp/v1/capabilities`,
+    );
+    return response.status === 200 && isStableDiffusionCppCapabilities(response.data)
+      ? parseSdcppDefaults(response.data)
+      : {};
+  } catch (error) {
+    signal.throwIfAborted();
+    logger.warn("[StableDiffusion] Could not read the loaded model's defaults", error);
+    return {};
+  }
+}
+
+/**
  * Generates an image for the tool's input. On a stable-diffusion.cpp server that lists its
  * models, the model is chosen (`chooseSdcppModel`), loaded when it is not loaded yet, and checked
  * against the files the result names; a model switched by another client during the generation
@@ -452,14 +524,35 @@ export async function generateStableDiffusionImage(
         stableDiffusionGenerationConfig(request.config, appConfig, signal),
       )
     ).data;
-  /** img2img sized for the model that renders it. */
-  const payloadFor = (model: SdcppModel) => {
-    const file = request.image?.file;
-    if (!file?.width || !file.height) {
-      return request.payload;
+  /**
+   * The request with the size, steps and sampling settings for the model that renders it, within
+   * the limits. Defaults the catalog does not give (a model outside it, or a recipe without them)
+   * are read from the server, which reports the ones it applies.
+   */
+  const payloadFor = async (
+    model: SdcppModel | undefined,
+    signal: AbortSignal,
+  ): Promise<{ payload: Record<string, unknown> } | { error: string }> => {
+    let defaults: StableDiffusionDefaults = {
+      ...(model?.width && { width: model.width }),
+      ...(model?.height && { height: model.height }),
+      ...(model?.steps && { steps: model.steps }),
+    };
+    if (defaults.width == null || defaults.height == null || defaults.steps == null) {
+      const loaded = await readSdcppDefaults(context, signal);
+      defaults = { ...loaded, ...defaults };
     }
-    const size = fitStableDiffusionSize(file.width, file.height, sdcppSizeTarget(model));
-    return { ...request.payload, ...size };
+    const longestSide = Math.max(defaults.width ?? 0, defaults.height ?? 0);
+    const target = model
+      ? sdcppSizeTarget(model)
+      : { longestSide: longestSide || IMAGE_SIZE, multiple: SIZE_MULTIPLE };
+    const result = resolveStableDiffusionSettings({ ...request.settings, defaults, target });
+    if (!result.ok) {
+      return { error: result.error.message };
+    }
+    signal.throwIfAborted();
+    const sampling = sdcppRecipeSampling(model, request.params);
+    return { payload: { ...request.payload, ...result.value, ...sampling } };
   };
 
   if (request.backend === 'webui') {
@@ -479,6 +572,11 @@ export async function generateStableDiffusionImage(
     url: context.url,
     waitMs: getOutboundTimeoutMs(appConfig, 'imageGenerationMs'),
   };
+  /** A server not identified yet gets the WebUI request prepared for it, already within the limits. */
+  const unlistedPayload = (signal: AbortSignal) =>
+    request.backend === 'sdcpp'
+      ? payloadFor(undefined, signal)
+      : Promise.resolve({ payload: request.payload });
   /**
    * Without a catalog no model can be chosen or loaded. The loaded one is used as it is, but when
    * `librechat.yaml` restricts models only after the server confirms it is a ready, allowed one,
@@ -493,7 +591,8 @@ export async function generateStableDiffusionImage(
       return status === 'unsupported' ? { error: STABLE_DIFFUSION_MODEL_UNSUPPORTED } : unavailable;
     }
     if (!restrictsSdcppModels(modelsConfig)) {
-      return { data: await generate(request.payload, signal) };
+      const sized = await unlistedPayload(signal);
+      return 'error' in sized ? sized : { data: await generate(sized.payload, signal) };
     }
     let loaded: SdcppModelStatus;
     try {
@@ -508,8 +607,11 @@ export async function generateStableDiffusionImage(
     if (!recipe || !hasReadySdcppModel(loaded) || !allowsSdcppModel(recipe, modelsConfig)) {
       return unavailable;
     }
-    signal.throwIfAborted();
-    const data = await generate(request.payload, signal);
+    const sized = await unlistedPayload(signal);
+    if ('error' in sized) {
+      return sized;
+    }
+    const data = await generate(sized.payload, signal);
     const check = verifySdcppModel(loaded, data.info);
     if (check.result === 'mismatch') {
       logger.warn(
@@ -542,7 +644,12 @@ export async function generateStableDiffusionImage(
     }
     signal.throwIfAborted();
     if (!choice.model) {
-      const data = await generate(request.payload, signal);
+      const loaded = models.find((candidate) => candidate.id === status.recipe);
+      const sized = await payloadFor(loaded, signal);
+      if ('error' in sized) {
+        return sized;
+      }
+      const data = await generate(sized.payload, signal);
       return { data, ...(status.recipe && { model: status.recipe }) };
     }
 
@@ -559,7 +666,11 @@ export async function generateStableDiffusionImage(
     noteSdcppModelLoaded(context.url, status.recipe);
 
     signal.throwIfAborted();
-    const data = await generate(payloadFor(choice.model), signal);
+    const sized = await payloadFor(choice.model, signal);
+    if ('error' in sized) {
+      return sized;
+    }
+    const data = await generate(sized.payload, signal);
     const check = verifySdcppModel(status, data.info);
     if (check.result === 'mismatch') {
       logger.warn(`[StableDiffusion] The model changed while ${model} generated (${check.detail})`);
