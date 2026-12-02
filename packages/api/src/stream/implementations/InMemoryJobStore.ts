@@ -1457,7 +1457,11 @@ export class InMemoryJobStore implements IJobStoreV2 {
           this.parkQueuedSteers(streamId, job, now);
           staleRunning++;
           const retirement = job.compact ? this.retireCompaction : undefined;
-          if (job.preserveForScheduleReconcile || retirement) {
+          /** A provider segment stays retained until its aborted execution can record the
+           *  drain; deleting it here would make settlement lose the identity it must fence
+           *  against. */
+          const undrained = job.providerExecutionId != null && job.providerDrained === false;
+          if (job.preserveForScheduleReconcile || retirement || undrained) {
             job.status = 'error';
             job.completedAt = now;
             job.error = job.preserveForScheduleReconcile
@@ -1472,7 +1476,7 @@ export class InMemoryJobStore implements IJobStoreV2 {
               if (!job.agentEventDeliveryKey)
                 await this.clearTerminalHostAction(streamId, job.createdAt);
             }
-            if (job.preserveForScheduleReconcile || job.terminalHostActionPending) {
+            if (job.preserveForScheduleReconcile || job.terminalHostActionPending || undrained) {
               retainedRecovered++;
               continue;
             }
