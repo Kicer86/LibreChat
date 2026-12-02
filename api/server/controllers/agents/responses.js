@@ -1102,6 +1102,7 @@ const executeResponse = async (envelope, { req, res }) => {
         const toolExecuteOptions = {
           runSignal: execution.signal,
           foregroundRunId: responseId,
+          onToolActivity: () => execution.touch(),
           ordinaryToolCancellation: ordinaryToolCancellationEnabled,
           backgroundCompletionResultMaxChars,
           provisionFiles: createProvisionFilesCallback({
@@ -1335,6 +1336,7 @@ const executeResponse = async (envelope, { req, res }) => {
         const toolExecuteOptions = {
           runSignal: execution.signal,
           foregroundRunId: responseId,
+          onToolActivity: () => execution.touch(),
           ordinaryToolCancellation: ordinaryToolCancellationEnabled,
           backgroundCompletionResultMaxChars,
           provisionFiles: createProvisionFilesCallback({

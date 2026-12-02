@@ -21,6 +21,10 @@ describe('outbound timeouts', () => {
     );
   });
 
+  it('gives local video generation headroom beyond the stale-job threshold', () => {
+    expect(getOutboundTimeoutMs(undefined, 'videoGenerationMs')).toBe(1_800_000);
+  });
+
   it('bounds directory verification by a configurable finite budget', () => {
     expect(getOutboundTimeoutMs(undefined, 'directoryMs')).toBe(30_000);
     expect(getOutboundTimeoutMs({ timeouts: { directoryMs: 50 } }, 'directoryMs')).toBe(50);

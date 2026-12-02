@@ -577,6 +577,12 @@ const initializeClientWithProvider = async ({
     emitAttachment: createAttachmentEmitter({ res, streamId, jobCreatedAt }),
     emitPtcProgress: createPtcProgressEmitter({ res, streamId, jobCreatedAt }),
     emitToolProgress: createToolProgressEmitter({ res, streamId, jobCreatedAt }),
+    /** The job's idle clock otherwise advances only with emitted chunks, so a tool waiting
+     *  on one long generation stage (a queued sd.cpp clip) would be reaped as stale. */
+    onToolActivity:
+      streamId && jobCreatedAt != null
+        ? () => GenerationJobManager.touchJob(streamId, jobCreatedAt)
+        : undefined,
     onSkillResolved: (skill, { agentId }) => {
       if (agentId === primaryConfig.id) {
         invokedSkillIdentities.set(skill.id, skill);

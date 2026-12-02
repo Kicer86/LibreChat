@@ -102,16 +102,19 @@ describe('watchWebuiProgress', () => {
       return next;
     });
     const reported: unknown[] = [];
+    const onActivity = jest.fn();
     await watchWebuiProgress({
       url: 'http://sd.local',
       probe,
       signal: watch.signal,
       onProgress: (progress) => reported.push(progress),
+      onActivity,
       sleep: async () => undefined,
     });
     expect(reported).toEqual([
       { stage: 'preparing' },
       { stage: 'sampling', completed: 2, total: 4 },
     ]);
+    expect(onActivity).toHaveBeenCalledTimes(3);
   });
 });
