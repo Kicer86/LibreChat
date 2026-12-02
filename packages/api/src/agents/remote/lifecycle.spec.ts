@@ -96,6 +96,36 @@ describe('Agent execution enrollment', () => {
     expect(touch).toHaveBeenCalledWith(execution.runId, execution.createdAt);
   });
 
+  it('retains a stale provider job until the aborted execution records its drain', async () => {
+    manager.configure({
+      jobStore: new InMemoryJobStore({ ttlAfterComplete: 60_000, staleJobTimeout: 1_000 }),
+      eventTransport: new InMemoryEventTransport(),
+      cleanupOnComplete: false,
+    });
+    const execution = await enrollAgentExecution(enrollmentParams('stale-provider'), { manager });
+    await execution.beginProviderExecution();
+    const base = Date.now();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(base + 5_000);
+
+    try {
+      await manager.getJobStore().cleanup();
+    } finally {
+      now.mockRestore();
+    }
+
+    expect(execution.signal.aborted).toBe(true);
+    expect(await manager.getJob(execution.runId)).toMatchObject({
+      status: 'error',
+      error: 'Generation timed out',
+      metadata: { providerDrained: false },
+    });
+    await expect(execution.settle(new Error('generation timed out'))).resolves.toEqual({});
+    expect(await manager.getJob(execution.runId)).toMatchObject({
+      status: 'error',
+      metadata: { providerDrained: true },
+    });
+  });
+
   it.each(['complete', 'signal-only', 'aborted'] as const)(
     'captures %s before default cleanup aborts the runtime signal',
     async (outcome) => {
