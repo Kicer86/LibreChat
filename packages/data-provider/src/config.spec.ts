@@ -3621,3 +3621,27 @@ describe('remote SDK runtime configuration', () => {
     );
   });
 });
+
+describe('custom endpoint reported context windows', () => {
+  const endpoint = { name: 'llama.cpp', apiKey: 'sk', baseURL: 'http://llama:8080/v1' };
+
+  it('accepts models.fetchTokenConfig and leaves it unset by default', () => {
+    const custom = {
+      ...endpoint,
+      models: { default: ['test-model'], fetch: true, fetchTokenConfig: true },
+    };
+    expect(endpointSchema.parse(custom).models.fetchTokenConfig).toBe(true);
+    expect(
+      endpointSchema.parse({ ...endpoint, models: { default: ['test-model'] } }).models
+        .fetchTokenConfig,
+    ).toBeUndefined();
+  });
+
+  it('rejects a non-boolean models.fetchTokenConfig', () => {
+    const custom = {
+      ...endpoint,
+      models: { default: ['test-model'], fetch: true, fetchTokenConfig: 'yes' },
+    };
+    expect(endpointSchema.safeParse(custom).success).toBe(false);
+  });
+});

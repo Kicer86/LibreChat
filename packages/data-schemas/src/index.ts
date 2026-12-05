@@ -71,6 +71,7 @@ export {
   tokenValues,
   cacheTokenValues,
   premiumTokenValues,
+  getEndpointTokenConfigEntry,
   defaultRate,
   createTxMethods,
   permissionBitSupersets,
