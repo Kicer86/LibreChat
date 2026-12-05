@@ -218,11 +218,11 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
       baseURLIsUserProvided,
     } of resolved) {
       const { models, headers: endpointHeaders } = endpoint;
-      // Include the provider and a fingerprint of the headers so two admin-trusted
-      // endpoints that happen to share the same baseURL+apiKey but configure
-      // different (potentially user-bound) headers don't reuse each other's
-      // fetched model list within the same request.
-      const uniqueKey = `${BASE_URL}__${API_KEY}__${endpoint.provider ?? ''}__${headersFingerprint(endpointHeaders)}`;
+      // Include the provider, a fingerprint of the headers and the reported-context opt-in
+      // so two admin-trusted endpoints that happen to share the same baseURL+apiKey but
+      // configure different (potentially user-bound) headers don't reuse each other's
+      // fetched model list or token config within the same request.
+      const uniqueKey = `${BASE_URL}__${API_KEY}__${endpoint.provider ?? ''}__${headersFingerprint(endpointHeaders)}__${models?.fetchTokenConfig === true}`;
 
       if (models?.fetch && !apiKeyIsUserProvided && !baseURLIsUserProvided) {
         if (!fetchPromisesMap[uniqueKey]) {
@@ -243,6 +243,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
             direct: endpoint.directEndpoint,
             userIdQuery: models.userIdQuery,
             tokenKey,
+            reportedContext: models.fetchTokenConfig === true,
           });
         }
         uniqueKeyToEndpointsMap[uniqueKey] = uniqueKeyToEndpointsMap[uniqueKey] || [];
@@ -289,6 +290,7 @@ export function createLoadConfigModels(deps: LoadConfigModelsDeps) {
                 skipCache: true,
                 /** Fetched with the user's key/URL — always user-scoped */
                 tokenKey: getTokenConfigKey(endpoint, name, req.user?.id ?? '', tenantId),
+                reportedContext: models.fetchTokenConfig === true,
               });
             })();
           uniqueKeyToEndpointsMap[userFetchKey] = uniqueKeyToEndpointsMap[userFetchKey] || [];

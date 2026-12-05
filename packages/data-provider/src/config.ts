@@ -2589,6 +2589,12 @@ export const endpointSchema = baseEndpointSchema.merge(
       default: z.array(modelItemSchema).min(1),
       fetch: z.boolean().optional(),
       userIdQuery: z.boolean().optional(),
+      /**
+       * Use the context window each model reports in the fetched list (llama.cpp
+       * `meta.n_ctx`, vLLM `max_model_len`, `context_length`) ahead of the built-in
+       * model map. Requires `fetch`; a static `tokenConfig` still takes precedence.
+       */
+      fetchTokenConfig: z.boolean().optional(),
     }),
     iconURL: z.string().optional(),
     modelDisplayLabel: z.string().optional(),
