@@ -67,6 +67,15 @@ function serve(
   let loaded = initial;
   const files = [...(generatedFiles ?? [])];
   mockGet.mockImplementation(async (requestUrl: string) => {
+    /** Started with only `--model-dir`, sd-server has no mode or defaults and says it is empty. */
+    if (!loaded.id && !loaded.file) {
+      if (requestUrl.endsWith('/sdcpp/v1/capabilities')) {
+        return { status: 200, data: { current_mode: '', defaults: {} } };
+      }
+      if (requestUrl.endsWith('/sdcpp/v1/models/status')) {
+        return { status: 200, data: { recipe: null, state: 'empty', error: null, models: {} } };
+      }
+    }
     if (requestUrl.endsWith('/sdcpp/v1/capabilities')) {
       return { status: 200, data: { current_mode: 'img_gen', defaults: {} } };
     }
