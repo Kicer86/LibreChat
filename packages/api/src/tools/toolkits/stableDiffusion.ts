@@ -46,16 +46,14 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   value != null && typeof value === 'object' && !Array.isArray(value);
 
 /**
- * Whether a `/sdcpp/v1/capabilities` response body is sd-server's: it names the current
- * generation mode and carries the loaded model's default generation parameters. A proxy or
+ * Whether a `/sdcpp/v1/capabilities` response body is sd-server's: it states the current
+ * generation mode and carries the loaded model's default generation parameters, both empty
+ * while no model is loaded (a server started with only `--model-dir`). A proxy or
  * another server answering the route with arbitrary JSON (`{}`, `[]`, an error object) is not.
  */
 export function isStableDiffusionCppCapabilities(data: unknown): boolean {
   return (
-    isPlainObject(data) &&
-    typeof data.current_mode === 'string' &&
-    data.current_mode.length > 0 &&
-    isPlainObject(data.defaults)
+    isPlainObject(data) && typeof data.current_mode === 'string' && isPlainObject(data.defaults)
   );
 }
 

@@ -107,12 +107,20 @@ describe('detectStableDiffusionBackend', () => {
     expect(probe).toHaveBeenCalledTimes(2);
   });
 
+  it('detects stable-diffusion.cpp that has no model loaded yet', async () => {
+    probe.mockResolvedValue({
+      status: 200,
+      data: { current_mode: '', defaults: {}, supported_modes: [], runtime: { state: 'empty' } },
+    });
+    await expect(detectStableDiffusionBackend(url, probe, 0)).resolves.toBe('sdcpp');
+  });
+
   it.each([
     ['an empty object', {}],
     ['an array', []],
     ['an error object', { error: 'unknown route' }],
     ['a mode without defaults', { current_mode: 'img_gen' }],
-    ['an empty mode', { current_mode: '', defaults: {} }],
+    ['defaults without a mode', { defaults: {} }],
   ])('does not take %s answering with HTTP 200 for stable-diffusion.cpp', async (_case, data) => {
     probe.mockResolvedValue({ status: 200, data });
     await expect(detectStableDiffusionBackend(url, probe, 0)).resolves.toBe('webui');
